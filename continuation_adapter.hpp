@@ -36,7 +36,7 @@ struct ContinuationComponent {
 class ContinuationAdapter final : public cache::Adapter {
  public:
   ContinuationAdapter(std::shared_ptr<Model> model, std::uint32_t context,
-                      cache::Identity identity);
+                      cache::Identity identity, bool enable_mtp = true);
   ~ContinuationAdapter() override;
 
   [[nodiscard]] Session& GetSession(cache::Slot& slot);
@@ -112,6 +112,7 @@ class ContinuationAdapter final : public cache::Adapter {
 
   std::shared_ptr<Model> model_;
   std::uint32_t context_;
+  bool enable_mtp_{true};
   std::vector<ContinuationComponent> components_;
   std::vector<cache::ComponentDescriptor> descriptors_;
   cache::Identity identity_;

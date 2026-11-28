@@ -623,7 +623,7 @@ int dense_run(int type, const DenseArgs& a, uint32_t io, hipStream_t stream) {
 
 constexpr int kSlots = 128;
 
-template <typename F, typename X, bool kPair>
+template <typename F, typename X, bool kPair, typename OutT = float>
 __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
     const uint8_t* __restrict__ w0, const uint8_t* __restrict__ w1,
     uint64_t expert_bytes, const X* __restrict__ x, uint32_t x_div,
@@ -711,14 +711,20 @@ __global__ __launch_bounds__(kThreads) void routed_f16_kernel(
       const int32_t slot = slot_of[t * 16 + lane % 16];
       if (slot < 0) continue;
 #pragma unroll
-      for (int e = 0; e < 8; ++e)
-        static_cast<float*>(y)[(uint64_t)slot * m + row0 + 2 * e + h] =
-            finite_or_zero(acc[t][e]);
+      for (int e = 0; e < 8; ++e) {
+        const float val = finite_or_zero(acc[t][e]);
+        if constexpr (sizeof(OutT) == 2) {
+          static_cast<_Float16*>(y)[(uint64_t)slot * m + row0 + 2 * e + h] =
+              static_cast<_Float16>(val);
+        } else {
+          static_cast<float*>(y)[(uint64_t)slot * m + row0 + 2 * e + h] = val;
+        }
+      }
     }
   }
 }
 
-template <typename F>
+template <typename F, typename OutT = float>
 int routed_launch(const void* w, const void* w_up, uint64_t expert_bytes,
                   const void* x, uint32_t x_div, const int32_t* rows,
                   const int32_t* bounds, const int32_t* tiles, uint32_t n_tiles,
@@ -727,12 +733,12 @@ int routed_launch(const void* w, const void* w_up, uint64_t expert_bytes,
   const auto* a = static_cast<const uint8_t*>(w);
   const auto* b = static_cast<const uint8_t*>(w_up);
   if (w_up) {
-    routed_f16_kernel<F, _Float16, true>
+    routed_f16_kernel<F, _Float16, true, OutT>
         <<<dim3((m + 127) / 128, n_tiles), kThreads, 0, stream>>>(
             a, b, expert_bytes, static_cast<const _Float16*>(x), x_div, rows,
             bounds, tiles, route_w, limit, y, m, k);
   } else {
-    routed_f16_kernel<F, _Float16, false>
+    routed_f16_kernel<F, _Float16, false, OutT>
         <<<dim3((m + 255) / 256, n_tiles), kThreads, 0, stream>>>(
             a, nullptr, expert_bytes, static_cast<const _Float16*>(x), x_div,
             rows, bounds, tiles, nullptr, 0.0f, y, m, k);
@@ -808,6 +814,41 @@ extern "C" int ling32_f16_routed(int type, const void* w, const void* w_up,
   }
 }
 
+extern "C" int ling32_f16_routed_f16(int type, const void* w,
+                                     uint64_t expert_bytes, const void* x_half,
+                                     uint32_t x_div, const int32_t* rows,
+                                     const int32_t* bounds,
+                                     const int32_t* tiles, uint32_t n_tiles,
+                                     uint16_t* y_half, uint32_t m, uint32_t k,
+                                     hipStream_t stream) {
+  if (k % 256 != 0 || m == 0 || m % 16 != 0 || n_tiles == 0 || x_div == 0)
+    return 1;
+  switch (type) {
+    case LING32_TYPE_Q4_0:
+      return routed_launch<Q4_0, _Float16>(w, nullptr, expert_bytes, x_half,
+                                           x_div, rows, bounds, tiles, n_tiles,
+                                           nullptr, 0.0f, y_half, m, k, stream);
+    case LING32_TYPE_Q8_0:
+      return routed_launch<Q8, _Float16>(w, nullptr, expert_bytes, x_half,
+                                         x_div, rows, bounds, tiles, n_tiles,
+                                         nullptr, 0.0f, y_half, m, k, stream);
+    case LING32_TYPE_Q4_K:
+      return routed_launch<Q4K, _Float16>(w, nullptr, expert_bytes, x_half,
+                                          x_div, rows, bounds, tiles, n_tiles,
+                                          nullptr, 0.0f, y_half, m, k, stream);
+    case LING32_TYPE_Q5_K:
+      return routed_launch<Q5K, _Float16>(w, nullptr, expert_bytes, x_half,
+                                          x_div, rows, bounds, tiles, n_tiles,
+                                          nullptr, 0.0f, y_half, m, k, stream);
+    case LING32_TYPE_Q6_K:
+      return routed_launch<Q6K, _Float16>(w, nullptr, expert_bytes, x_half,
+                                          x_div, rows, bounds, tiles, n_tiles,
+                                          nullptr, 0.0f, y_half, m, k, stream);
+    default:
+      return 1;
+  }
+}
+
 extern "C" uint32_t ling32_f16_routed_plan(const int32_t* ids, uint32_t slots,
                                            uint32_t n_experts, int32_t* rows,
                                            int32_t* bounds, int32_t* tiles) {
@@ -825,6 +866,118 @@ extern "C" uint32_t ling32_f16_routed_plan(const int32_t* ids, uint32_t slots,
   for (uint32_t e = n_experts; e > 0; --e) bounds[e] = bounds[e - 1];
   bounds[0] = 0;
   return n_tiles;
+}
+
+namespace {
+
+__global__ void RoutedCountKernel(const int32_t* __restrict__ ids,
+                                  uint32_t slots, uint32_t n_experts,
+                                  int32_t* __restrict__ counts) {
+  const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+  if (s >= slots) return;
+  const int32_t e = ids[s];
+  if (e >= 0 && static_cast<uint32_t>(e) < n_experts) {
+    atomicAdd(&counts[e], 1);
+  }
+}
+
+__launch_bounds__(512) __global__
+    void RoutedPrefixAndTilesKernel(int32_t* __restrict__ bounds,
+                                    uint32_t n_experts, uint32_t max_tiles,
+                                    int32_t* __restrict__ cursors,
+                                    int32_t* __restrict__ tiles) {
+  // Supports up to 1024 experts (Ling-3.2-air has 512).
+  // On entry, bounds[0..n_experts-1] holds expert counts.
+  __shared__ int32_t s_cnt[1024];
+  __shared__ int32_t s_nt[1024];
+  const uint32_t tid = threadIdx.x;
+  for (uint32_t e = tid; e < 1024u; e += 512u) {
+    const int32_t c = (e < n_experts) ? bounds[e] : 0;
+    s_cnt[e] = c;
+    s_nt[e] = (c + kSlots - 1) / kSlots;
+  }
+  __syncthreads();
+
+  // Hillis-Steele inclusive scan over 1024 entries (10 steps in LDS).
+  for (uint32_t off = 1; off < 1024u; off <<= 1) {
+    int32_t v0 = 0, v1 = 0, t0 = 0, t1 = 0;
+    if (tid >= off) {
+      v0 = s_cnt[tid - off];
+      t0 = s_nt[tid - off];
+    }
+    if (tid + 512u >= off) {
+      v1 = s_cnt[tid + 512u - off];
+      t1 = s_nt[tid + 512u - off];
+    }
+    __syncthreads();
+    s_cnt[tid] += v0;
+    s_nt[tid] += t0;
+    s_cnt[tid + 512u] += v1;
+    s_nt[tid + 512u] += t1;
+    __syncthreads();
+  }
+
+  if (tid == 0) bounds[0] = 0;
+  for (uint32_t e = tid; e < n_experts; e += 512u) {
+    const int32_t b_start = (e == 0) ? 0 : s_cnt[e - 1];
+    const int32_t b_end = s_cnt[e];
+    bounds[e + 1] = b_end;
+    cursors[e] = b_start;
+    const int32_t t_start = (e == 0) ? 0 : s_nt[e - 1];
+    const int32_t nt = s_nt[e] - t_start;
+    for (int32_t t = 0; t < nt; ++t) {
+      const uint32_t idx = static_cast<uint32_t>(t_start + t);
+      if (idx < max_tiles) {
+        tiles[idx] = static_cast<int32_t>(e | (static_cast<uint32_t>(t) << 16));
+      }
+    }
+  }
+  const uint32_t total_tiles =
+      n_experts > 0 ? static_cast<uint32_t>(s_nt[n_experts - 1]) : 0u;
+  for (uint32_t idx = total_tiles + tid; idx < max_tiles; idx += 512u) {
+    tiles[idx] = -1;
+  }
+}
+
+__global__ void RoutedScatterKernel(const int32_t* __restrict__ ids,
+                                    uint32_t slots, uint32_t n_experts,
+                                    int32_t* __restrict__ cursors,
+                                    int32_t* __restrict__ rows) {
+  const uint32_t s = blockIdx.x * blockDim.x + threadIdx.x;
+  if (s >= slots) return;
+  const int32_t e = ids[s];
+  if (e >= 0 && static_cast<uint32_t>(e) < n_experts) {
+    const int32_t pos = atomicAdd(&cursors[e], 1);
+    rows[pos] = static_cast<int32_t>(s);
+  }
+}
+
+}  // namespace
+
+extern "C" int ling32_f16_routed_plan_gpu(const int32_t* ids, uint32_t slots,
+                                          uint32_t n_experts, int32_t* rows,
+                                          int32_t* bounds, int32_t* tiles,
+                                          uint32_t max_tiles, int32_t* cursors,
+                                          hipStream_t stream) {
+  if (n_experts == 0 || n_experts > 1024u) return 1;
+  // Temporarily use bounds[0..n_experts-1] as counts; zero it first.
+  if (hipMemsetAsync(bounds, 0, static_cast<size_t>(n_experts) * sizeof(int32_t),
+                     stream) != hipSuccess) {
+    return 1;
+  }
+  if (slots > 0) {
+    const uint32_t blocks = (slots + 255u) / 256u;
+    RoutedCountKernel<<<blocks, 256, 0, stream>>>(ids, slots, n_experts,
+                                                  bounds);
+  }
+  RoutedPrefixAndTilesKernel<<<1, 512, 0, stream>>>(
+      bounds, n_experts, max_tiles, cursors, tiles);
+  if (slots > 0) {
+    const uint32_t blocks = (slots + 255u) / 256u;
+    RoutedScatterKernel<<<blocks, 256, 0, stream>>>(ids, slots, n_experts,
+                                                    cursors, rows);
+  }
+  return hipGetLastError() == hipSuccess ? 0 : 1;
 }
 
 #if defined(__HIP_DEVICE_COMPILE__)

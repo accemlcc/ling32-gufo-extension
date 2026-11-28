@@ -98,6 +98,8 @@ struct LayerWeights {
   DeviceTensor attn_kv_a_norm;
   DeviceTensor wk_b;
   DeviceTensor wv_b;
+  DeviceTensor wk_b_f16;  // [32*128][512] F16 transposed per head for Flash-MLA
+  DeviceTensor wv_b_f16;  // [32*128][512] F16 for Flash-MLA
   DeviceTensor attn_gate;
 
   // Shared attention output
@@ -207,7 +209,8 @@ class Session {
 
   static std::unique_ptr<Session> Create(const Model& model,
                                          std::uint32_t max_context,
-                                         std::string* error);
+                                         std::string* error,
+                                         bool enable_mtp = true);
 
   bool Reset(std::string* error);
 
@@ -267,6 +270,7 @@ class Session {
   std::int32_t* BeginRestore(std::uint32_t n);
 
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
+  [[nodiscard]] bool mtp_enabled() const noexcept { return enable_mtp_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
   }
@@ -318,10 +322,12 @@ class Session {
 
   const Model& model_;
   std::uint32_t max_context_ = 0;
+  bool enable_mtp_ = false;
   std::uint32_t position_ = 0;
   std::int32_t rope_offset_ = 0;
   std::uint64_t state_bytes_ = 0;
   hipStream_t stream_ = nullptr;
+  void* blas_ = nullptr;
   WriteHook write_hook_ = nullptr;
   void* write_hook_data_ = nullptr;
   std::shared_ptr<ImageInputs> images_;
@@ -364,48 +370,52 @@ class Session {
   bool InjectImageEmbeddings(float* d_dst, std::uint32_t pos_start,
                              std::uint32_t n, std::string* error);
 
-  // Reusable per-chunk scratch (sized for kPrefillMax = 512 tokens)
+  // Reusable per-chunk scratch (sized for kPrefillMax = 4096 tokens)
+  std::vector<std::int32_t> h_pos_;
+  std::vector<std::int32_t> h_rope_t_;
+  std::vector<std::int32_t> h_rope_hw_;
   std::int32_t* d_tokens_ = nullptr;
   std::int32_t* d_pos_ = nullptr;
   std::int32_t* d_rope_t_ = nullptr;
   std::int32_t* d_rope_hw_ = nullptr;
-  float* d_hidden_ = nullptr;            // [256][2560]
-  float* d_norm_ = nullptr;              // [256][2560]
-  std::uint16_t* d_norm_h_ = nullptr;    // [256][2560] FP16 for WMMA
-  float* d_q_ = nullptr;                 // [256][6144]
-  float* d_k_ = nullptr;                 // [256][4096]
-  float* d_v_ = nullptr;                 // [256][4096]
-  float* d_q_conv_ = nullptr;            // [256][4096]
-  float* d_k_conv_ = nullptr;            // [256][4096]
-  float* d_v_conv_ = nullptr;            // [256][4096]
-  float* d_f_a_ = nullptr;               // [256][4096]
-  float* d_g_a_ = nullptr;               // [256][4096]
-  float* d_beta_ = nullptr;              // [256][32]
-  float* d_attn_out_ = nullptr;          // [256][4096]
-  float* d_kva_ = nullptr;               // [256][576]
-  float* d_q_abs_ = nullptr;             // [256][32][576]
-  float* d_mla_ctx_ = nullptr;           // [256][32][512]
-  float* d_mla_work_ = nullptr;          // split-K scratch (32-tok slices)
+  float* d_hidden_ = nullptr;
+  float* d_norm_ = nullptr;
+  std::uint16_t* d_norm_h_ = nullptr;
+  float* d_q_ = nullptr;
+  float* d_k_ = nullptr;
+  float* d_v_ = nullptr;
+  float* d_f_a_ = nullptr;
+  float* d_g_a_ = nullptr;
+  float* d_beta_ = nullptr;
+  float* d_attn_out_ = nullptr;
+  float* d_kva_ = nullptr;
+  float* d_q_abs_ = nullptr;       // decode-only [16][32][576]
+  float* d_mla_ctx_ = nullptr;     // decode-only [16][32][512]
+  float* d_mla_work_ = nullptr;    // split-K scratch
   std::uint64_t mla_work_floats_ = 0;
-  float* d_ffn_mid_ = nullptr;           // [256][6144]
-  std::uint16_t* d_ffn_mid_h_ = nullptr; // [256][6144] FP16 for WMMA
-  float* d_router_logits_ = nullptr;     // [256][512]
-  std::int32_t* d_expert_ids_ = nullptr; // [256][8]
-  float* d_expert_w_ = nullptr;          // [256][8]
-  std::int32_t* d_routed_rows_ = nullptr;   // [256*8]
-  std::int32_t* d_routed_bounds_ = nullptr; // [513]
-  std::int32_t* d_routed_tiles_ = nullptr;  // [256*8 + 512]
-  std::vector<std::int32_t> h_expert_ids_;
-  std::vector<std::int32_t> h_routed_rows_;
-  std::vector<std::int32_t> h_routed_bounds_;
-  std::vector<std::int32_t> h_routed_tiles_;
-  float* d_exp_gate_ = nullptr;          // [256*8][768]
-  float* d_exp_up_ = nullptr;            // [256*8][768]
-  float* d_exp_mid_ = nullptr;           // [256*8][768]
-  std::uint16_t* d_exp_mid_h_ = nullptr; // [256*8][768] FP16 for WMMA
-  float* d_exp_out_ = nullptr;           // [256*8][2560]
-  float* d_moe_sum_ = nullptr;           // [256][2560]
-  float* d_logits_ = nullptr;            // [n_vocab]
+  // Non-absorbed WMMA Flash-MLA prefill scratch (4096-row KV strip)
+  std::uint16_t* d_mla_q16_ = nullptr;   // [kPrefillMax][32][192]
+  std::uint16_t* d_mla_kn16_ = nullptr;  // [kMlaStrip][32][128]
+  std::uint16_t* d_mla_k16_ = nullptr;   // [kMlaStrip][32][192]
+  std::uint16_t* d_mla_v16_ = nullptr;   // [kMlaStrip][32][128]
+  float* d_mla_m_ = nullptr;             // [kPrefillMax][32]
+  float* d_mla_l_ = nullptr;             // [kPrefillMax][32]
+  float* d_ffn_mid_ = nullptr;
+  std::uint16_t* d_ffn_mid_h_ = nullptr;
+  float* d_router_logits_ = nullptr;
+  std::int32_t* d_expert_ids_ = nullptr;
+  float* d_expert_w_ = nullptr;
+  std::int32_t* d_routed_rows_ = nullptr;
+  std::int32_t* d_routed_bounds_ = nullptr;
+  std::int32_t* d_routed_cursors_ = nullptr;
+  std::int32_t* d_routed_tiles_ = nullptr;
+  float* d_exp_gate_ = nullptr;
+  float* d_exp_up_ = nullptr;
+  float* d_exp_mid_ = nullptr;
+  std::uint16_t* d_exp_mid_h_ = nullptr;
+  float* d_exp_out_ = nullptr;           // decode-only [16*8][2560]
+  std::uint16_t* d_exp_out_h_ = nullptr; // prefill [kPrefillMax*8][2560] F16
+  float* d_logits_ = nullptr;
   void* d_gemv_scratch_ = nullptr;
 
   std::vector<void*> owned_allocs_;

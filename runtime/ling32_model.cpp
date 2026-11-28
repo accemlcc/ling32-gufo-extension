@@ -438,6 +438,44 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
   if (model->output_.ptr == nullptr) {
     model->output_.ptr = model->tok_embd_.ptr;
   }
+
+  // Build FP16 wk_b (transposed per head) and wv_b for non-absorbed Flash-MLA
+  // prefill (7 MLA layers * 2 * 4 MiB = 56 MiB).
+  const std::size_t kvb_bytes =
+      static_cast<std::size_t>(cfg.n_head) * cfg.qk_nope_head_dim *
+      cfg.kv_lora_rank * sizeof(std::uint16_t);
+  for (auto& L : model->layers_) {
+    if (L.is_kda || L.wk_b.type != LING32_TYPE_Q8_0 ||
+        L.wv_b.type != LING32_TYPE_Q8_0) {
+      continue;
+    }
+    void* wk16 = nullptr;
+    void* wv16 = nullptr;
+    if (hipMalloc(&wk16, kvb_bytes) != hipSuccess ||
+        hipMalloc(&wv16, kvb_bytes) != hipSuccess) {
+      if (wk16) (void)hipFree(wk16);
+      if (wv16) (void)hipFree(wv16);
+      if (error) *error = "ling32air: hipMalloc failed for Flash-MLA wk/wv F16";
+      return nullptr;
+    }
+    model->owned_allocs_.push_back(wk16);
+    model->owned_allocs_.push_back(wv16);
+    if (ling32_mla_build_kvb_f16(L.wk_b.ptr, L.wv_b.ptr,
+                                 static_cast<std::uint16_t*>(wk16),
+                                 static_cast<std::uint16_t*>(wv16),
+                                 nullptr) != 0) {
+      if (error) *error = "ling32air: ling32_mla_build_kvb_f16 failed";
+      return nullptr;
+    }
+    L.wk_b_f16 = {wk16, LING32_TYPE_F16, kvb_bytes};
+    L.wv_b_f16 = {wv16, LING32_TYPE_F16, kvb_bytes};
+    total_bytes += 2 * kvb_bytes;
+  }
+  if (hipDeviceSynchronize() != hipSuccess) {
+    if (error) *error = "ling32air: Flash-MLA wk/wv sync failed";
+    return nullptr;
+  }
+
   model->weight_bytes_ = total_bytes;
   return model;
 }

@@ -158,9 +158,11 @@ class ContinuationAdapter::State final : public cache::Slot {
 
 ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
                                          std::uint32_t context,
-                                         cache::Identity identity)
+                                         cache::Identity identity,
+                                         bool enable_mtp)
     : model_(std::move(model)),
       context_(context),
+      enable_mtp_(enable_mtp && model_ && model_->has_mtp()),
       identity_(std::move(identity)) {
   if (!model_ || identity_.empty() || context < 2) {
     throw std::invalid_argument("invalid Ling-3.2-air adapter configuration");
@@ -189,7 +191,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
          .row_bytes = mla_row_bytes,
          .rows_per_chunk = kMlaChunkRows});
   }
-  if (model_->has_mtp()) {
+  if (enable_mtp_) {
     add(ContinuationPart::kMtpRows, 0,
         {.id = {},
          .kind = cache::ComponentKind::kAppendRows,
@@ -204,8 +206,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       static_cast<std::size_t>(cfg.kda_d_inner) * (cfg.ssm_d_conv - 1) *
       sizeof(float);
   const std::size_t pending_h_bytes =
-      model_->has_mtp() ? static_cast<std::size_t>(cfg.d_model) * sizeof(float)
-                        : 0;
+      enable_mtp_ ? static_cast<std::size_t>(cfg.d_model) * sizeof(float) : 0;
   const std::size_t total_kda_bytes =
       static_cast<std::size_t>(cfg.n_kda_layers) *
           (kda_rec_bytes + 3 * kda_conv_bytes) +
@@ -231,7 +232,8 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
     }
   };
-  put(3);  // Component layout version 3 (with MTP + M-RoPE rope_offset)
+  put(3);  // Component layout version 3 (with optional MTP + M-RoPE rope_offset)
+  put(enable_mtp_ ? 1u : 0u);
   put(context);
 }
 
@@ -300,7 +302,7 @@ cache::Identity ContinuationAdapter::CompatibilityIdentity() const {
 std::unique_ptr<cache::Slot> ContinuationAdapter::CreateSlot(
     cache::MutationGuard& guard) {
   std::string error;
-  auto session = Session::Create(*model_, context_, &error);
+  auto session = Session::Create(*model_, context_, &error, enable_mtp_);
   if (!session) throw std::runtime_error(error);
   return std::make_unique<State>(*this, guard, std::move(session));
 }
@@ -320,7 +322,7 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
   if (!state.IsValid() || first > end || end > context_) {
     throw std::invalid_argument("invalid Ling-3.2-air prefill plan");
   }
-  constexpr Rows kPass = 512;
+  constexpr Rows kPass = 4096;
   std::vector<Rows> result;
   while (first < end) {
     first += std::min<Rows>(end - first, kPass);
@@ -354,7 +356,7 @@ std::vector<ContinuationAdapter::Piece> ContinuationAdapter::PrivateRegion(
         add(state.session->KdaConvK(k), conv_bytes, false);
         add(state.session->KdaConvV(k), conv_bytes, false);
       }
-      if (model_->has_mtp()) {
+      if (enable_mtp_) {
         add(state.session->PendingH(),
             static_cast<std::size_t>(cfg.d_model) * sizeof(float), false);
       }

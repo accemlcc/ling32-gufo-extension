@@ -1307,6 +1307,223 @@ void TestF16WmmaSuite() {
   (void)hipFree(d_sc);
 }
 
+void TestFlashMlaAndFastKda() {
+  std::mt19937 rng(2026);
+  std::normal_distribution<float> dist(0.0f, 0.35f);
+
+  // 1. Verify wave-per-row KdaRecurrenceBatchKernel (n=32 > 16) matches
+  //    token-by-token KdaRecurrence128Kernel (n=1) bit-close.
+  {
+    constexpr uint32_t n = 32, nh = 4, d = 128, di = nh * d;
+    std::vector<float> q(n * di), k(n * di), v(n * di), fa(n * di), ga(n * di);
+    std::vector<float> beta(n * nh), dt(di), sa(nh), norm(d);
+    std::vector<float> st_init(nh * d * d);
+    for (auto& x : q) x = dist(rng);
+    for (auto& x : k) x = dist(rng);
+    for (auto& x : v) x = dist(rng);
+    for (auto& x : fa) x = dist(rng);
+    for (auto& x : ga) x = dist(rng);
+    for (auto& x : beta) x = dist(rng);
+    for (auto& x : dt) x = dist(rng);
+    for (auto& x : sa) x = 0.5f + 0.5f * std::abs(dist(rng));
+    for (auto& x : norm) x = 0.8f + 0.2f * dist(rng);
+    for (auto& x : st_init) x = 0.1f * dist(rng);
+
+    auto* dq = Device(q);
+    auto* dk = Device(k);
+    auto* dv = Device(v);
+    auto* dfa = Device(fa);
+    auto* dga = Device(ga);
+    auto* db = Device(beta);
+    auto* ddt = Device(dt);
+    auto* dsa = Device(sa);
+    auto* dnorm = Device(norm);
+    auto* dst1 = Device(st_init);
+    auto* dst2 = Device(st_init);
+    std::vector<float> out_seq(n * di, 0.0f), out_bat(n * di, 0.0f);
+    auto* do1 = Device(out_seq);
+    auto* do2 = Device(out_bat);
+
+    for (uint32_t t = 0; t < n; ++t) {
+      Expect(ling32_kda_recurrence(dq + t * di, dk + t * di, dv + t * di,
+                                   dfa + t * di, ddt, dsa, db + t * nh,
+                                   dga + t * di, dnorm, dst1, do1 + t * di, 1,
+                                   nh, -5.0f, 1e-6f, nullptr) == 0,
+             "kda seq step");
+    }
+    Expect(ling32_kda_recurrence(dq, dk, dv, dfa, ddt, dsa, db, dga, dnorm,
+                                 dst2, do2, n, nh, -5.0f, 1e-6f, nullptr) == 0,
+           "kda batch");
+    Expect(hipDeviceSynchronize() == hipSuccess, "sync kda batch");
+    const auto to_dbl = [](const std::vector<float>& v) {
+      return std::vector<double>(v.begin(), v.end());
+    };
+    Near(Host(do2, n * di), to_dbl(Host(do1, n * di)), 2e-5, "kda_batch_out");
+    Near(Host(dst2, nh * d * d), to_dbl(Host(dst1, nh * d * d)), 2e-5,
+         "kda_batch_state");
+    (void)hipFree(dq);
+    (void)hipFree(dk);
+    (void)hipFree(dv);
+    (void)hipFree(dfa);
+    (void)hipFree(dga);
+    (void)hipFree(db);
+    (void)hipFree(ddt);
+    (void)hipFree(dsa);
+    (void)hipFree(dnorm);
+    (void)hipFree(dst1);
+    (void)hipFree(dst2);
+    (void)hipFree(do1);
+    (void)hipFree(do2);
+  }
+
+  // 2. Verify causal WMMA Flash-MLA (single strip AND 2-strip online merge)
+  //    against FP64 CPU reference for heads=32, d_qk=192, d_v=128.
+  {
+    constexpr uint32_t n = 80, pos0 = 40, total_kv = pos0 + n;
+    constexpr uint32_t nh = 32, dqk = 192, dv = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dqk));
+    std::vector<float> qf(n * nh * dqk), kf(total_kv * nh * dqk),
+        vf(total_kv * nh * dv);
+    for (auto& x : qf) x = dist(rng);
+    for (auto& x : kf) x = dist(rng);
+    for (auto& x : vf) x = dist(rng);
+
+    std::vector<uint16_t> qh(qf.size()), kh(kf.size()), vh(vf.size());
+    auto* dqf = Device(qf);
+    auto* dkf = Device(kf);
+    auto* dvf = Device(vf);
+    auto* dqh = Device(qh);
+    auto* dkh = Device(kh);
+    auto* dvh = Device(vh);
+    Expect(ling32_cast_f32_to_f16(dqf, dqh, qf.size(), nullptr) == 0 &&
+               ling32_cast_f32_to_f16(dkf, dkh, kf.size(), nullptr) == 0 &&
+               ling32_cast_f32_to_f16(dvf, dvh, vf.size(), nullptr) == 0,
+           "cast flash mla inputs");
+
+    std::vector<float> zeros_o(n * nh * dv, 0.0f);
+    std::vector<float> zeros_s(n * nh, 0.0f);
+    auto* do_single = Device(zeros_o);
+    auto* do_split = Device(zeros_o);
+    auto* dm = Device(zeros_s);
+    auto* dl = Device(zeros_s);
+
+    // Single-strip launch
+    Expect(ling32_mla_prefill_wmma(dqh, dkh, dvh, do_single, dm, dl, n, pos0, 0,
+                                   total_kv, scale, 0, 1, nullptr) == 0,
+           "flash mla single");
+    // Two-strip launch (strip 0: 0..64, strip 1: 64..120)
+    constexpr uint32_t split = 64;
+    Expect(ling32_mla_prefill_wmma(dqh, dkh, dvh, do_split, dm, dl, n, pos0, 0,
+                                   split, scale, 0, 0, nullptr) == 0 &&
+               ling32_mla_prefill_wmma(dqh, dkh + split * nh * dqk,
+                                       dvh + split * nh * dv, do_split, dm, dl,
+                                       n, pos0, split, total_kv - split, scale,
+                                       1, 1, nullptr) == 0,
+           "flash mla 2-strip");
+    Expect(hipDeviceSynchronize() == hipSuccess, "sync flash mla");
+
+    const auto got_single = Host(do_single, zeros_o.size());
+    const auto got_split = Host(do_split, zeros_o.size());
+    Near(got_split, std::vector<double>(got_single.begin(), got_single.end()),
+         2e-4, "flash_mla_2strip_vs_1strip");
+
+    // FP64 CPU reference on head 0 and head 31
+    double max_err = 0.0;
+    for (uint32_t h : {0u, 15u, 31u}) {
+      for (uint32_t t = 0; t < n; ++t) {
+        const uint32_t k_lim = pos0 + t + 1;
+        std::vector<double> sc(k_lim);
+        double mx = -1e30;
+        for (uint32_t s = 0; s < k_lim; ++s) {
+          double dot = 0.0;
+          for (uint32_t i = 0; i < dqk; ++i) {
+            dot += static_cast<double>(qf[(t * nh + h) * dqk + i]) *
+                   static_cast<double>(kf[(s * nh + h) * dqk + i]);
+          }
+          sc[s] = dot * scale;
+          mx = std::max(mx, sc[s]);
+        }
+        double sum = 0.0;
+        for (uint32_t s = 0; s < k_lim; ++s) {
+          sc[s] = std::exp(sc[s] - mx);
+          sum += sc[s];
+        }
+        for (uint32_t i = 0; i < dv; ++i) {
+          double acc = 0.0;
+          for (uint32_t s = 0; s < k_lim; ++s) {
+            acc += (sc[s] / sum) * vf[(s * nh + h) * dv + i];
+          }
+          max_err = std::max(
+              max_err, std::abs(got_single[(t * nh + h) * dv + i] - acc));
+        }
+      }
+    }
+    Expect(max_err < 3e-3, "flash_mla_fp64_ref");
+    (void)hipFree(dqf);
+    (void)hipFree(dkf);
+    (void)hipFree(dvf);
+    (void)hipFree(dqh);
+    (void)hipFree(dkh);
+    (void)hipFree(dvh);
+    (void)hipFree(do_single);
+    (void)hipFree(do_split);
+    (void)hipFree(dm);
+    (void)hipFree(dl);
+  }
+}
+
+void TestGpuRoutedPlan() {
+  // Verify GPU routed MoE plan against CPU routed plan (bounds, tiles, multiset)
+  const uint32_t n_exp = 512, slots = 4096;
+  const uint32_t max_tiles = slots / 128u + n_exp;
+  std::vector<int32_t> ids(slots);
+  for (uint32_t s = 0; s < slots; ++s) {
+    ids[s] = static_cast<int32_t>((s * 37u + (s >> 3) * 13u) % n_exp);
+  }
+  std::vector<int32_t> c_rows(slots), c_bounds(n_exp + 1), c_tiles(max_tiles);
+  const uint32_t c_nt = ling32_f16_routed_plan(
+      ids.data(), slots, n_exp, c_rows.data(), c_bounds.data(), c_tiles.data());
+
+  auto* d_ids = Device(ids);
+  auto* d_rows = DeviceZeros<int32_t>(slots);
+  auto* d_bounds = DeviceZeros<int32_t>(n_exp + 1);
+  auto* d_cursors = DeviceZeros<int32_t>(n_exp);
+  auto* d_tiles = DeviceZeros<int32_t>(max_tiles);
+  Expect(ling32_f16_routed_plan_gpu(d_ids, slots, n_exp, d_rows, d_bounds,
+                                    d_tiles, max_tiles, d_cursors,
+                                    nullptr) == 0,
+         "routed_plan_gpu");
+  Expect(hipDeviceSynchronize() == hipSuccess, "routed_plan_gpu sync");
+  const auto g_bounds = Host(d_bounds, n_exp + 1);
+  const auto g_tiles = Host(d_tiles, max_tiles);
+  const auto g_rows = Host(d_rows, slots);
+  Expect(g_bounds == c_bounds, "routed_plan_gpu bounds");
+  for (uint32_t t = 0; t < max_tiles; ++t) {
+    const int32_t want = t < c_nt ? c_tiles[t] : -1;
+    if (g_tiles[t] != want) {
+      Expect(false, "routed_plan_gpu tiles");
+      break;
+    }
+  }
+  for (uint32_t e = 0; e < n_exp; ++e) {
+    std::vector<int32_t> a(c_rows.begin() + c_bounds[e],
+                           c_rows.begin() + c_bounds[e + 1]);
+    std::vector<int32_t> b(g_rows.begin() + g_bounds[e],
+                           g_rows.begin() + g_bounds[e + 1]);
+    std::sort(a.begin(), a.end());
+    std::sort(b.begin(), b.end());
+    if (a != b) {
+      Expect(false, "routed_plan_gpu rows");
+      break;
+    }
+  }
+  (void)hipFree(d_ids);
+  (void)hipFree(d_rows);
+  (void)hipFree(d_bounds);
+  (void)hipFree(d_cursors);
+  (void)hipFree(d_tiles);
+}
+
 }  // namespace
 
 int main() {
@@ -1322,6 +1539,8 @@ int main() {
   TestMlaSuite();
   TestRouteGrouped();
   TestF16WmmaSuite();
+  TestFlashMlaAndFastKda();
+  TestGpuRoutedPlan();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "ling32air_kernels_test: %d failure(s)\n", g_failures);

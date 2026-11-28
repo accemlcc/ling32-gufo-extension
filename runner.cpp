@@ -253,7 +253,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
                                 std::size_t ram) const override {
     (void)ram;
     auto adapter = std::make_unique<ContinuationAdapter>(
-        model_, max_context_, component_identity_);
+        model_, max_context_, component_identity_, use_mtp_);
     return hip::CreateHipComponentCacheResources(
         std::move(adapter), ledger,
         {[] { return CacheCeilingBytes(); },
@@ -297,7 +297,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
                 .max_in_pass_checkpoints = 0,
             },
         .sampling_defaults = SamplingDefaults(),
-        .scheduling = {.pass_tokens = 512,
+        .scheduling = {.pass_tokens = 4096,
                        .max_layer_groups = 1,
                        .max_yield_decode_width = 1},
     };

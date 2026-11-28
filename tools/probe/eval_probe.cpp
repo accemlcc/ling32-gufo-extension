@@ -53,8 +53,8 @@ int RunOracle(gufo::models::ling32_air::Model& model,
 
   std::string err;
   std::uint32_t max_ctx = 4096;
-  auto session =
-      gufo::models::ling32_air::Session::Create(model, max_ctx, &err);
+  auto session = gufo::models::ling32_air::Session::Create(
+      model, max_ctx, &err, mtp_drafts > 0);
   if (!session) {
     std::fprintf(stderr, "Session::Create failed: %s\n", err.c_str());
     return 1;
@@ -282,7 +282,8 @@ int main(int argc, char** argv) {
   }
 
   if (prompt.empty()) prompt = "The capital of France is";
-  auto session = gufo::models::ling32_air::Session::Create(*model, 4096, &err);
+  auto session = gufo::models::ling32_air::Session::Create(
+      *model, 4096, &err, mtp_drafts > 0);
   if (!session) {
     std::fprintf(stderr, "Session::Create failed: %s\n", err.c_str());
     return 1;

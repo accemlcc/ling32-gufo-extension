@@ -6,11 +6,13 @@ A Gufo source extension for inclusionAI's
 MoE + embedded MTP `blk.42`) on Linux x86-64 / AMD Strix Halo (`gfx1151`,
 ROCm 10.1).
 
-**Status:** Phases 0–7 complete (chat template, tool dialect, BPE tokenizer,
-HIP kernels, multi-shard GGUF loader, FP16 WMMA batched prefill, native MTP
-`blk.42` + prompt lookup speculative decoding, `ling3vl` multimodal vision
-with 3D M-RoPE, and `gufo serve llm` with KDA+MLA+MTP+Vision component cache
-continuation). See [docs/PLAN.md](docs/PLAN.md) for the full roadmap.
+**Status:** Phases 0–8 complete (chat template, tool dialect, BPE tokenizer,
+HIP kernels, multi-shard GGUF loader, 4096-token FP16 WMMA batched prefill,
+fused 1-block/head DPP/`permlanex16` KDA recurrence, non-absorbed WMMA
+Flash-MLA, GPU-side MoE routed planning, native MTP `blk.42` + prompt lookup
+speculative decoding, `ling3vl` multimodal vision with 3D M-RoPE, and
+`gufo serve llm` with KDA+MLA+MTP+Vision component cache continuation). See
+[docs/PLAN.md](docs/PLAN.md) for the full roadmap.
 
 ## Model files
 
@@ -23,14 +25,26 @@ Compatible with `Xylolabs/Ling-3.2-air-GGUF` (`Q4_K_M`, `Q5_K_M`) as well.
 
 ## Benchmarks on AMD Strix Halo (`gfx1151`, ROCm 10.1)
 
+### `gufo bench` (GPU-only, `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, Vision enabled)
+
+| Prompt (`-p`) | Prefill (`pp`, tok/s) | Plain Decode (`tg128`, tok/s) |
+| --- | ---: | ---: |
+| `512` | **`1,400.8`** | `36.4` |
+| `2048` | **`1,926.0`** | `35.5` |
+| `4096` | **`1,828.0`** | `34.7` |
+| `8192` | **`1,696.3`** | `33.4` |
+| `16384` | **`1,566.2`** | `31.1` |
+
+### Speculative Decode (`--speculative mtp`, native `blk.42`, `K=2`)
+
 Measured on `bartowski/Ling-3.2-air-GGUF:Q4_K_M` against mainline `llama.cpp`
-(`llama-server` Vulkan) on the same machine (`3/3` exact greedy matches):
+(`llama-server` Vulkan) on the same machine:
 
 | Prompt | `llama.cpp` (Vulkan AR) | Gufo `ling32air` (AR) | Gufo `ling32air` (Native MTP `K=2`) |
 | --- | --- | --- | --- |
-| `capital` (5 tok) | `51.7 pp` / `34.9 tg` | `79.7 pp` / `36.6 tg` | `76.8 pp` / **`57.6 tg`** (87% acc) |
-| `chat_math` (33 tok) | `126.7 pp` / `34.8 tg` | `262.1 pp` / `37.1 tg` | `247.9 pp` / **`49.2 tg`** (83% acc) |
-| `long_repeat` (638 tok) | `530.7 pp` / `33.9 tg` | `757.4 pp` / `36.6 tg` | **`805.4 pp`** / **`44.9 tg`** (55% acc) |
+| `capital` (5 tok) | `51.7 pp` / `34.9 tg` | `79.7 pp` / `36.6 tg` | `72.6 pp` / **`56.9 tg`** (87% acc) |
+| `chat_math` (33 tok) | `126.7 pp` / `34.8 tg` | `262.1 pp` / `37.1 tg` | `207.6 pp` / **`50.3 tg`** (83% acc) |
+| `long_repeat` (638 tok) | `530.7 pp` / `33.9 tg` | `1,246 pp` / `36.6 tg` | **`1,217.6 pp`** / **`47.9 tg`** (67% acc) |
 
 Live `gufo serve llm --speculative mtp` serving metrics:
 

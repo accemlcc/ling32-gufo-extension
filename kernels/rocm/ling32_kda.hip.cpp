@@ -296,6 +296,186 @@ __launch_bounds__(128, 1) __global__
   WriteStateCoalesced(s_matrix, tid, resident);
 }
 
+// Fused 1-block-per-head, 16-token-tiled KDA prefill kernel (n > 16):
+//   Grid: n_heads (32), Block: 1024 (32 wave32s x 4 value rows = 128 rows).
+//   Every DRAM tensor (q, k, v, f_a, g_a) is read EXACTLY ONCE and out is
+//   written ONCE via coalesced float4 stores; pre-norm, decay expf, beta
+//   sigmoid, recurrence, and output RMSNorm+gate all fuse in LDS.
+__device__ __forceinline__ float XorLane(float v, int offset) {
+#if defined(__gfx1151__)
+  const int b = __builtin_bit_cast(int, v);
+  int r = b;
+  switch (offset) {
+    case 1:
+      r = __builtin_amdgcn_update_dpp(0, b, 0x161, 0xF, 0xF, false);
+      return __builtin_bit_cast(float, r);
+    case 2:
+      r = __builtin_amdgcn_update_dpp(0, b, 0x162, 0xF, 0xF, false);
+      return __builtin_bit_cast(float, r);
+    case 4:
+      r = __builtin_amdgcn_update_dpp(0, b, 0x164, 0xF, 0xF, false);
+      return __builtin_bit_cast(float, r);
+    case 8:
+      r = __builtin_amdgcn_update_dpp(0, b, 0x168, 0xF, 0xF, false);
+      return __builtin_bit_cast(float, r);
+    case 16:
+      r = __builtin_amdgcn_permlanex16(b, b, 0x76543210, 0xfedcba98, false,
+                                       false);
+      return __builtin_bit_cast(float, r);
+  }
+#endif
+  return __shfl_xor(v, offset, 32);
+}
+
+__device__ __forceinline__ float WaveSum32(float v) {
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) v += XorLane(v, off);
+  return v;
+}
+
+__launch_bounds__(1024, 1) __global__
+    void KdaFusedBlockKernel(const float* __restrict__ q,
+                             const float* __restrict__ k,
+                             const float* __restrict__ v,
+                             const float* __restrict__ f_a,
+                             const float* __restrict__ dt_bias,
+                             const float* __restrict__ ssm_a,
+                             const float* __restrict__ beta_in,
+                             const float* __restrict__ g_a,
+                             const float* __restrict__ ssm_norm,
+                             float* __restrict__ state, float* __restrict__ out,
+                             uint32_t n, uint32_t n_heads, float lower_bound,
+                             float eps) {
+  constexpr uint32_t kTileT = 16;
+  constexpr int kRowsPerWave = 4;
+  __shared__ float s_q[kTileT][128];
+  __shared__ float s_k[kTileT][128];
+  __shared__ float s_d[kTileT][128];
+  __shared__ float s_v[kTileT][128];
+  __shared__ float s_o[kTileT][128];
+  __shared__ float s_beta[kTileT];
+
+  const uint32_t h = blockIdx.x;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t wave = threadIdx.x >> 5u;
+  const uint64_t d_inner = static_cast<uint64_t>(n_heads) * 128u;
+  const uint64_t hoff = static_cast<uint64_t>(h) * 128u;
+  const uint32_t row0 = wave * kRowsPerWave;
+
+  const float a_h = ssm_a[h];
+  const float4 dt4 =
+      *(reinterpret_cast<const float4*>(dt_bias + hoff) + lane);
+  const float4 nw4 = *(reinterpret_cast<const float4*>(ssm_norm) + lane);
+
+  float4 s[kRowsPerWave];
+#pragma unroll
+  for (int r = 0; r < kRowsPerWave; ++r) {
+    s[r] = *(reinterpret_cast<const float4*>(
+                 state + (hoff + static_cast<uint64_t>(row0 + r)) * 128u) +
+             lane);
+  }
+  constexpr float kQScale = 0.08838834764831845f;  // 1 / sqrt(128)
+
+  for (uint32_t t0 = 0; t0 < n; t0 += kTileT) {
+    const uint32_t cnt = (t0 + kTileT <= n) ? kTileT : (n - t0);
+
+    // Phase A: parallel load + pre-norm (waves 0..cnt-1) & decay/beta
+    // (waves 16..16+cnt-1) into LDS.
+    if (wave < cnt) {
+      const uint32_t dt = wave;
+      const uint64_t base = static_cast<uint64_t>(t0 + dt) * d_inner + hoff;
+      const float4 q4 = *(reinterpret_cast<const float4*>(q + base) + lane);
+      const float4 k4 = *(reinterpret_cast<const float4*>(k + base) + lane);
+      const float4 v4 = *(reinterpret_cast<const float4*>(v + base) + lane);
+      const float qq = q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w;
+      const float kk = k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w;
+      const float inv_q = rsqrtf(WaveSum32(qq) + eps) * kQScale;
+      const float inv_k = rsqrtf(WaveSum32(kk) + eps);
+      *(reinterpret_cast<float4*>(s_q[dt]) + lane) =
+          make_float4(q4.x * inv_q, q4.y * inv_q, q4.z * inv_q, q4.w * inv_q);
+      *(reinterpret_cast<float4*>(s_k[dt]) + lane) =
+          make_float4(k4.x * inv_k, k4.y * inv_k, k4.z * inv_k, k4.w * inv_k);
+      *(reinterpret_cast<float4*>(s_v[dt]) + lane) = v4;
+    } else if (wave >= 16u && (wave - 16u) < cnt) {
+      const uint32_t dt = wave - 16u;
+      const uint64_t base = static_cast<uint64_t>(t0 + dt) * d_inner + hoff;
+      const float4 f4 = *(reinterpret_cast<const float4*>(f_a + base) + lane);
+      *(reinterpret_cast<float4*>(s_d[dt]) + lane) =
+          make_float4(expf(lower_bound * Sigmoid((f4.x + dt4.x) * a_h)),
+                      expf(lower_bound * Sigmoid((f4.y + dt4.y) * a_h)),
+                      expf(lower_bound * Sigmoid((f4.z + dt4.z) * a_h)),
+                      expf(lower_bound * Sigmoid((f4.w + dt4.w) * a_h)));
+      if (lane == 0) {
+        s_beta[dt] =
+            Sigmoid(beta_in[static_cast<uint64_t>(t0 + dt) * n_heads + h]);
+      }
+    }
+    __syncthreads();
+
+    // Phase B: recurrence across the 16-token tile from LDS only.
+    for (uint32_t dt = 0; dt < cnt; ++dt) {
+      const float4 q4 = *(reinterpret_cast<const float4*>(s_q[dt]) + lane);
+      const float4 k4 = *(reinterpret_cast<const float4*>(s_k[dt]) + lane);
+      const float4 d4 = *(reinterpret_cast<const float4*>(s_d[dt]) + lane);
+      const float beta = s_beta[dt];
+
+      float kv_part[kRowsPerWave];
+      float v_val[kRowsPerWave];
+#pragma unroll
+      for (int r = 0; r < kRowsPerWave; ++r) {
+        s[r].x *= d4.x;
+        s[r].y *= d4.y;
+        s[r].z *= d4.z;
+        s[r].w *= d4.w;
+        kv_part[r] =
+            s[r].x * k4.x + s[r].y * k4.y + s[r].z * k4.z + s[r].w * k4.w;
+        v_val[r] = s_v[dt][row0 + r];
+      }
+      float o_part[kRowsPerWave];
+#pragma unroll
+      for (int r = 0; r < kRowsPerWave; ++r) {
+        const float kv_col = WaveSum32(kv_part[r]);
+        const float delta = (v_val[r] - kv_col) * beta;
+        s[r].x = fmaf(k4.x, delta, s[r].x);
+        s[r].y = fmaf(k4.y, delta, s[r].y);
+        s[r].z = fmaf(k4.z, delta, s[r].z);
+        s[r].w = fmaf(k4.w, delta, s[r].w);
+        o_part[r] =
+            s[r].x * q4.x + s[r].y * q4.y + s[r].z * q4.z + s[r].w * q4.w;
+      }
+#pragma unroll
+      for (int r = 0; r < kRowsPerWave; ++r) {
+        const float o_col = WaveSum32(o_part[r]);
+        if (lane == 0) s_o[dt][row0 + r] = o_col;
+      }
+    }
+    __syncthreads();
+
+    // Phase C: parallel RMSNorm + output gate + coalesced float4 global store.
+    if (wave < cnt) {
+      const uint32_t dt = wave;
+      const uint64_t base = static_cast<uint64_t>(t0 + dt) * d_inner + hoff;
+      const float4 o4 = *(reinterpret_cast<const float4*>(s_o[dt]) + lane);
+      const float4 g4 = *(reinterpret_cast<const float4*>(g_a + base) + lane);
+      const float sq = o4.x * o4.x + o4.y * o4.y + o4.z * o4.z + o4.w * o4.w;
+      const float rms = rsqrtf(WaveSum32(sq) * (1.0f / 128.0f) + eps);
+      *(reinterpret_cast<float4*>(out + base) + lane) =
+          make_float4((o4.x * rms * nw4.x) * Sigmoid(g4.x),
+                      (o4.y * rms * nw4.y) * Sigmoid(g4.y),
+                      (o4.z * rms * nw4.z) * Sigmoid(g4.z),
+                      (o4.w * rms * nw4.w) * Sigmoid(g4.w));
+    }
+    __syncthreads();
+  }
+
+#pragma unroll
+  for (int r = 0; r < kRowsPerWave; ++r) {
+    *(reinterpret_cast<float4*>(
+          state + (hoff + static_cast<uint64_t>(row0 + r)) * 128u) +
+      lane) = s[r];
+  }
+}
+
 }  // namespace
 
 extern "C" int ling32_kda_conv1d_silu(const float* x_in, const float* conv_w,
@@ -344,6 +524,12 @@ extern "C" int ling32_kda_recurrence(
     uint32_t n, uint32_t n_heads, float lower_bound, float eps,
     hipStream_t stream) {
   if (n == 0 || n_heads == 0) return 0;
+  if (n > LING32_GEMV_MAX_TOKENS) {
+    KdaFusedBlockKernel<<<n_heads, 1024, 0, stream>>>(
+        q, k, v, f_a, dt_bias, ssm_a, beta_in, g_a, ssm_norm, state, out, n,
+        n_heads, lower_bound, eps);
+    return Status();
+  }
   KdaRecurrence128Kernel<<<n_heads, 128, 0, stream>>>(
       q, k, v, f_a, dt_bias, ssm_a, beta_in, g_a, ssm_norm, state, nullptr, out,
       n, n_heads, lower_bound, eps);

@@ -1,8 +1,10 @@
 #include "runtime/ling32_runtime.hpp"
 
 #include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +21,9 @@ namespace gufo::models::ling32_air {
 namespace {
 
 constexpr std::uint32_t kDecodeMax = LING32_GEMV_MAX_TOKENS;  // 16
-constexpr std::uint32_t kPrefillMax = 512;
+constexpr std::uint32_t kPrefillMax = 4096;
+constexpr std::uint32_t kMlaPrefillStripKv = 4096;
+constexpr std::uint32_t kMtpSubChunk = 512;
 constexpr std::uint32_t kMlaAttnSlice = 32;
 
 template<typename T>
@@ -55,9 +59,26 @@ bool IsFloatType(int type) noexcept {
 bool LaunchProj(const DeviceTensor& w, const float* x_f32,
                 const std::uint16_t* x_h, float* y, std::uint32_t m,
                 std::uint32_t k, std::uint32_t n, void* scratch,
-                hipStream_t stream, const char* op, std::string* error) {
+                hipblasHandle_t blas, hipStream_t stream, const char* op,
+                std::string* error) {
   if (n > kDecodeMax) {
     if (w.type == LING32_TYPE_F32) {
+      if (blas != nullptr) {
+        const float alpha = 1.0f;
+        const float beta = 0.0f;
+        if (hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                         static_cast<int>(m), static_cast<int>(n),
+                         static_cast<int>(k), &alpha,
+                         static_cast<const float*>(w.ptr), static_cast<int>(k),
+                         x_f32, static_cast<int>(k), &beta, y,
+                         static_cast<int>(m)) != HIPBLAS_STATUS_SUCCESS) {
+          if (error) {
+            *error = std::string("ling32air: hipblasSgemm failed in ") + op;
+          }
+          return false;
+        }
+        return true;
+      }
       return CheckKernel(
           ling32_sgemm_nt(x_f32, static_cast<const float*>(w.ptr), y, n, m, k,
                           stream),
@@ -75,7 +96,7 @@ bool LaunchProj(const DeviceTensor& w, const float* x_f32,
       const std::uint32_t sn = std::min(kDecodeMax, n - off);
       if (!LaunchProj(w, x_f32 + static_cast<std::size_t>(off) * k, nullptr,
                       y + static_cast<std::size_t>(off) * m, m, k, sn, scratch,
-                      stream, op, error)) {
+                      blas, stream, op, error)) {
         return false;
       }
     }
@@ -114,7 +135,8 @@ bool LaunchProjPair(const DeviceTensor& w1, float* y1, std::uint32_t m1,
                     const DeviceTensor& w2, float* y2, std::uint32_t m2,
                     const float* x_f32, const std::uint16_t* x_h,
                     std::uint32_t k, std::uint32_t n, void* scratch,
-                    hipStream_t stream, const char* op, std::string* error) {
+                    hipblasHandle_t blas, hipStream_t stream, const char* op,
+                    std::string* error) {
   if (w1.type == w2.type && !IsFloatType(w1.type) && k % 256 == 0) {
     if (n > kDecodeMax && m1 % 16 == 0 && m2 % 16 == 0) {
       return CheckKernel(
@@ -131,8 +153,10 @@ bool LaunchProjPair(const DeviceTensor& w1, float* y1, std::uint32_t m1,
           op, error);
     }
   }
-  return LaunchProj(w1, x_f32, x_h, y1, m1, k, n, scratch, stream, op, error) &&
-         LaunchProj(w2, x_f32, x_h, y2, m2, k, n, scratch, stream, op, error);
+  return LaunchProj(w1, x_f32, x_h, y1, m1, k, n, scratch, blas, stream, op,
+                    error) &&
+         LaunchProj(w2, x_f32, x_h, y2, m2, k, n, scratch, blas, stream, op,
+                    error);
 }
 
 bool LaunchGrouped(const DeviceTensor& w, const float* x, float* y,
@@ -177,6 +201,9 @@ bool LaunchGrouped(const DeviceTensor& w, const float* x, float* y,
 }  // namespace
 
 Session::~Session() {
+  if (blas_ != nullptr) {
+    (void)hipblasDestroy(static_cast<hipblasHandle_t>(blas_));
+  }
   if (stream_ != nullptr) {
     (void)hipStreamSynchronize(stream_);
     (void)hipStreamDestroy(stream_);
@@ -188,13 +215,14 @@ Session::~Session() {
 
 std::unique_ptr<Session> Session::Create(const Model& model,
                                          std::uint32_t max_context,
-                                         std::string* error) {
+                                         std::string* error, bool enable_mtp) {
   const auto& cfg = model.config();
   if (max_context == 0 || max_context > cfg.context_length) {
     max_context = cfg.context_length;
   }
 
   std::unique_ptr<Session> s(new Session(model, max_context));
+  s->enable_mtp_ = enable_mtp && model.has_mtp();
   const hipError_t serr =
       hipStreamCreateWithFlags(&s->stream_, hipStreamNonBlocking);
   if (serr != hipSuccess) {
@@ -204,8 +232,16 @@ std::unique_ptr<Session> Session::Create(const Model& model,
     }
     return nullptr;
   }
+  hipblasHandle_t blas = nullptr;
+  if (hipblasCreate(&blas) != HIPBLAS_STATUS_SUCCESS ||
+      hipblasSetStream(blas, s->stream_) != HIPBLAS_STATUS_SUCCESS) {
+    if (blas) (void)hipblasDestroy(blas);
+    if (error) *error = "ling32air: hipblasCreate failed";
+    return nullptr;
+  }
+  s->blas_ = blas;
 
-  // Persistent state: 7 MLA FP16 KV caches + 1 MTP FP16 KV cache + 35 KDA.
+  // Persistent state: 7 MLA FP16 KV caches + optional MTP FP16 KV cache + 35 KDA.
   s->mla_kv_.resize(cfg.n_mla_layers, nullptr);
   const std::size_t mla_elems =
       static_cast<std::size_t>(max_context) * cfg.mla_dk;
@@ -215,7 +251,7 @@ std::unique_ptr<Session> Session::Create(const Model& model,
       return nullptr;
     }
   }
-  if (model.has_mtp()) {
+  if (s->enable_mtp_) {
     if (!AllocBuf(&s->mtp_kv_, mla_elems, &s->owned_allocs_, &s->state_bytes_,
                   error) ||
         !AllocBuf(&s->d_pending_h_, cfg.d_model, &s->owned_allocs_,
@@ -263,21 +299,31 @@ std::unique_ptr<Session> Session::Create(const Model& model,
     }
   }
 
-  // Scratch buffers for chunks up to kPrefillMax = 512 tokens.
+  // Scratch buffers for chunks up to kPrefillMax = 4096 tokens.
   const std::size_t q_dim = std::max<std::size_t>(
       cfg.kda_d_inner, static_cast<std::size_t>(cfg.n_head) * cfg.qk_head_dim);
   const std::size_t ffn_dim =
       std::max<std::size_t>(cfg.d_ff, cfg.d_ff_shexp);
   const std::size_t max_slots =
       static_cast<std::size_t>(kPrefillMax) * cfg.n_expert_used;
-  const std::size_t max_tiles = max_slots + cfg.n_expert;
+  const std::size_t max_tiles = max_slots / 16u + cfg.n_expert + 16u;
+  const std::size_t dec_slots =
+      static_cast<std::size_t>(kDecodeMax) * cfg.n_expert_used;
+  bool any_split_exps = false;
+  for (const auto& L : model.layers()) {
+    if (!L.is_dense_ffn && L.ffn_gate_exps.type != L.ffn_up_exps.type) {
+      any_split_exps = true;
+    }
+  }
+  const std::size_t split_slots = any_split_exps ? max_slots : dec_slots;
+  const std::size_t absorbed_n = s->enable_mtp_ ? kMtpSubChunk : kDecodeMax;
   s->mla_work_floats_ = ling32_mla_attention_work(kMlaAttnSlice, cfg.n_head);
 
-  s->h_expert_ids_.resize(max_slots);
-  s->h_routed_rows_.resize(max_slots);
-  s->h_routed_bounds_.resize(cfg.n_expert + 1);
-  s->h_routed_tiles_.resize(max_tiles);
+  s->h_pos_.resize(kPrefillMax);
+  s->h_rope_t_.resize(kPrefillMax);
+  s->h_rope_hw_.resize(2u * kPrefillMax);
 
+  const std::size_t h_nextn_n = s->enable_mtp_ ? kPrefillMax : kVerifyMax;
   std::uint8_t* gemv_raw = nullptr;
   if (!AllocBuf(&s->d_tokens_, kPrefillMax, &s->owned_allocs_, nullptr,
                 error) ||
@@ -286,57 +332,88 @@ std::unique_ptr<Session> Session::Create(const Model& model,
                 error) ||
       !AllocBuf(&s->d_rope_hw_, 2u * kPrefillMax, &s->owned_allocs_, nullptr,
                 error) ||
-      !AllocBuf(&s->d_hidden_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_h_nextn_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_h_shift_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_mtp_eh_, kPrefillMax * 2u * cfg.d_model,
+      !AllocBuf(&s->d_hidden_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.d_model,
                 &s->owned_allocs_, nullptr, error) ||
-      !AllocBuf(&s->d_mtp_h_tmp_, cfg.d_model, &s->owned_allocs_, nullptr,
-                error) ||
+      !AllocBuf(&s->d_h_nextn_, h_nextn_n * cfg.d_model, &s->owned_allocs_,
+                nullptr, error) ||
+      (s->enable_mtp_ &&
+       (!AllocBuf(&s->d_h_shift_,
+                  static_cast<std::size_t>(kPrefillMax) * cfg.d_model,
+                  &s->owned_allocs_, nullptr, error) ||
+        !AllocBuf(&s->d_mtp_eh_,
+                  static_cast<std::size_t>(kMtpSubChunk) * 2u * cfg.d_model,
+                  &s->owned_allocs_, nullptr, error) ||
+        !AllocBuf(&s->d_mtp_h_tmp_, cfg.d_model, &s->owned_allocs_, nullptr,
+                  error))) ||
       !AllocBuf(&s->d_argmax_, kVerifyMax, &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_verify_logits_,
                 static_cast<std::size_t>(kVerifyMax) * cfg.n_vocab,
                 &s->owned_allocs_, nullptr, error) ||
-      !AllocBuf(&s->d_norm_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_norm_h_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_q_, kPrefillMax * q_dim, &s->owned_allocs_, nullptr,
-                error) ||
-      !AllocBuf(&s->d_k_, kPrefillMax * cfg.kda_d_inner, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_v_, kPrefillMax * cfg.kda_d_inner, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_q_conv_, kPrefillMax * cfg.kda_d_inner, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_k_conv_, kPrefillMax * cfg.kda_d_inner, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_v_conv_, kPrefillMax * cfg.kda_d_inner, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_f_a_, kPrefillMax * cfg.kda_d_inner, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_g_a_, kPrefillMax * cfg.kda_d_inner, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_beta_, kPrefillMax * cfg.n_head, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_attn_out_, kPrefillMax * cfg.kda_d_inner,
+      !AllocBuf(&s->d_norm_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.d_model,
                 &s->owned_allocs_, nullptr, error) ||
-      !AllocBuf(&s->d_kva_, kPrefillMax * cfg.mla_dk, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_q_abs_, kPrefillMax * cfg.n_head * cfg.mla_dk,
+      !AllocBuf(&s->d_norm_h_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.d_model,
                 &s->owned_allocs_, nullptr, error) ||
-      !AllocBuf(&s->d_mla_ctx_, kPrefillMax * cfg.n_head * cfg.kv_lora_rank,
+      !AllocBuf(&s->d_q_, static_cast<std::size_t>(kPrefillMax) * q_dim,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_k_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.kda_d_inner,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_v_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.kda_d_inner,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_f_a_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.kda_d_inner,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_g_a_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.kda_d_inner,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_beta_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.n_head,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_attn_out_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.kda_d_inner,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_kva_, static_cast<std::size_t>(kPrefillMax) * cfg.mla_dk,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_q_abs_, absorbed_n * cfg.n_head * cfg.mla_dk,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_mla_ctx_, absorbed_n * cfg.n_head * cfg.kv_lora_rank,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_mla_work_, s->mla_work_floats_, &s->owned_allocs_,
                 nullptr, error) ||
-      !AllocBuf(&s->d_ffn_mid_, kPrefillMax * ffn_dim, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_ffn_mid_h_, kPrefillMax * ffn_dim, &s->owned_allocs_,
-                nullptr, error) ||
-      !AllocBuf(&s->d_router_logits_, kPrefillMax * cfg.n_expert,
+      !AllocBuf(&s->d_mla_q16_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.n_head *
+                    cfg.qk_head_dim,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_mla_kn16_,
+                static_cast<std::size_t>(kMlaPrefillStripKv) * cfg.n_head *
+                    cfg.qk_nope_head_dim,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_mla_k16_,
+                static_cast<std::size_t>(kMlaPrefillStripKv) * cfg.n_head *
+                    cfg.qk_head_dim,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_mla_v16_,
+                static_cast<std::size_t>(kMlaPrefillStripKv) * cfg.n_head *
+                    cfg.v_head_dim,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_mla_m_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.n_head,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_mla_l_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.n_head,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_ffn_mid_,
+                static_cast<std::size_t>(kPrefillMax) * ffn_dim,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_ffn_mid_h_,
+                static_cast<std::size_t>(kPrefillMax) * ffn_dim,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_router_logits_,
+                static_cast<std::size_t>(kPrefillMax) * cfg.n_expert,
                 &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_expert_ids_, max_slots, &s->owned_allocs_, nullptr,
                 error) ||
@@ -346,19 +423,21 @@ std::unique_ptr<Session> Session::Create(const Model& model,
                 error) ||
       !AllocBuf(&s->d_routed_bounds_, cfg.n_expert + 1, &s->owned_allocs_,
                 nullptr, error) ||
+      !AllocBuf(&s->d_routed_cursors_, cfg.n_expert, &s->owned_allocs_, nullptr,
+                error) ||
       !AllocBuf(&s->d_routed_tiles_, max_tiles, &s->owned_allocs_, nullptr,
                 error) ||
-      !AllocBuf(&s->d_exp_gate_, max_slots * cfg.d_ff_exp, &s->owned_allocs_,
+      !AllocBuf(&s->d_exp_gate_, split_slots * cfg.d_ff_exp, &s->owned_allocs_,
                 nullptr, error) ||
-      !AllocBuf(&s->d_exp_up_, max_slots * cfg.d_ff_exp, &s->owned_allocs_,
+      !AllocBuf(&s->d_exp_up_, split_slots * cfg.d_ff_exp, &s->owned_allocs_,
                 nullptr, error) ||
-      !AllocBuf(&s->d_exp_mid_, max_slots * cfg.d_ff_exp, &s->owned_allocs_,
+      !AllocBuf(&s->d_exp_mid_, dec_slots * cfg.d_ff_exp, &s->owned_allocs_,
                 nullptr, error) ||
       !AllocBuf(&s->d_exp_mid_h_, max_slots * cfg.d_ff_exp, &s->owned_allocs_,
                 nullptr, error) ||
-      !AllocBuf(&s->d_exp_out_, max_slots * cfg.d_model, &s->owned_allocs_,
+      !AllocBuf(&s->d_exp_out_, dec_slots * cfg.d_model, &s->owned_allocs_,
                 nullptr, error) ||
-      !AllocBuf(&s->d_moe_sum_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
+      !AllocBuf(&s->d_exp_out_h_, max_slots * cfg.d_model, &s->owned_allocs_,
                 nullptr, error) ||
       !AllocBuf(&s->d_logits_, cfg.n_vocab, &s->owned_allocs_, nullptr,
                 error) ||
@@ -534,29 +613,44 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
                           const std::int32_t* d_rope_hw, bool inject_images,
                           bool want_argmax, float* d_h_out,
                           std::int32_t* argmax_out, std::string* error) {
-  if (!model_.has_mtp() || tokens.empty()) return true;
+  if (!enable_mtp_ || tokens.empty()) return true;
   const auto& cfg = model_.config();
-  const auto& M = model_.mtp_layer();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
-  const bool batched = (n > kDecodeMax);
+  if (n > kMtpSubChunk) {
+    for (std::uint32_t off = 0; off < n; off += kMtpSubChunk) {
+      const std::uint32_t sn = std::min(kMtpSubChunk, n - off);
+      const bool is_last = (off + sn == n);
+      if (!RunMtpLayer(
+              tokens.subspan(off, sn),
+              d_h_in + static_cast<std::size_t>(off) * cfg.d_model,
+              pos_start + off, d_rope_t ? d_rope_t + off : nullptr,
+              d_rope_hw ? d_rope_hw + 2u * off : nullptr, inject_images,
+              is_last && want_argmax, is_last ? d_h_out : nullptr,
+              is_last ? argmax_out : nullptr, error)) {
+        return false;
+      }
+    }
+    return true;
+  }
 
-  std::int32_t host_pos[kPrefillMax];
-  std::int32_t host_rope_t[kPrefillMax];
+  const auto& M = model_.mtp_layer();
+  const bool batched = (n > kDecodeMax);
+  auto blas = static_cast<hipblasHandle_t>(blas_);
+
   for (std::uint32_t i = 0; i < n; ++i) {
-    host_pos[i] = static_cast<std::int32_t>(pos_start + i);
-    host_rope_t[i] =
-        static_cast<std::int32_t>(pos_start + i) + rope_offset_;
+    h_pos_[i] = static_cast<std::int32_t>(pos_start + i);
+    h_rope_t_[i] = static_cast<std::int32_t>(pos_start + i) + rope_offset_;
   }
   if (hipMemcpyAsync(d_tokens_, tokens.data(), n * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess ||
-      hipMemcpyAsync(d_pos_, host_pos, n * sizeof(std::int32_t),
+      hipMemcpyAsync(d_pos_, h_pos_.data(), n * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess) {
     if (error) *error = "ling32air: failed to copy MTP tokens/positions";
     return false;
   }
   const std::int32_t* rope_t_ptr = d_rope_t;
   if (rope_t_ptr == nullptr && rope_offset_ != 0) {
-    if (hipMemcpyAsync(d_rope_t_, host_rope_t, n * sizeof(std::int32_t),
+    if (hipMemcpyAsync(d_rope_t_, h_rope_t_.data(), n * sizeof(std::int32_t),
                        hipMemcpyHostToDevice, stream_) != hipSuccess) {
       if (error) *error = "ling32air: failed to copy MTP rope_t";
       return false;
@@ -578,8 +672,8 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
               cfg.d_model, cfg.rms_norm_eps, stream_),
           "mtp_eh_norm", error) ||
       !LaunchProj(M.nextn_eh_proj, d_mtp_eh_, nullptr, d_hidden_, cfg.d_model,
-                  2u * cfg.d_model, n, d_gemv_scratch_, stream_, "mtp_eh_proj",
-                  error)) {
+                  2u * cfg.d_model, n, d_gemv_scratch_, blas, stream_,
+                  "mtp_eh_proj", error)) {
     return false;
   }
 
@@ -607,8 +701,8 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
   }
 
   if (!LaunchProjPair(M.wq, d_q_, q_total, M.wkv_a_mqa, d_kva_, cfg.mla_dk,
-                      d_norm_, norm_h, cfg.d_model, n, d_gemv_scratch_, stream_,
-                      "mtp_q_kva", error) ||
+                      d_norm_, norm_h, cfg.d_model, n, d_gemv_scratch_, blas,
+                      stream_, "mtp_q_kva", error) ||
       !CheckKernel(
           ling32_mla_kv_prep_store(
               d_kva_, static_cast<const float*>(M.attn_kv_a_norm.ptr), mtp_kv_,
@@ -655,8 +749,8 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
                      static_cast<std::uint64_t>(cfg.n_head) * cfg.v_head_dim,
                      cfg.v_head_dim, stream_, "mtp_wv_b", error) ||
       !LaunchProj(M.attn_gate, d_norm_, norm_h, d_beta_, cfg.n_head,
-                  cfg.d_model, n, d_gemv_scratch_, stream_, "mtp_attn_gate",
-                  error) ||
+                  cfg.d_model, n, d_gemv_scratch_, blas, stream_,
+                  "mtp_attn_gate", error) ||
       !CheckKernel(ling32_head_gate_mul(d_attn_out_, d_beta_, n, cfg.n_head,
                                         cfg.v_head_dim, stream_),
                    "mtp_head_gate_mul", error) ||
@@ -687,7 +781,7 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
   const std::uint32_t n_slots = n * cfg.n_expert_used;
   const std::uint32_t max_cols = std::min<std::uint32_t>(n, kDecodeMax);
   if (!LaunchProj(M.ffn_gate_inp, d_norm_, norm_h, d_router_logits_,
-                  cfg.n_expert, cfg.d_model, n, d_gemv_scratch_, stream_,
+                  cfg.n_expert, cfg.d_model, n, d_gemv_scratch_, blas, stream_,
                   "mtp_router", error) ||
       !CheckKernel(
           ling32_route_grouped(
@@ -701,26 +795,13 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
   }
 
   if (batched) {
-    if (hipMemcpyAsync(h_expert_ids_.data(), d_expert_ids_,
-                       n_slots * sizeof(std::int32_t), hipMemcpyDeviceToHost,
-                       stream_) != hipSuccess ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
-      if (error) *error = "ling32air: failed to copy MTP router ids";
-      return false;
-    }
-    const std::uint32_t n_tiles = ling32_f16_routed_plan(
-        h_expert_ids_.data(), n_slots, cfg.n_expert, h_routed_rows_.data(),
-        h_routed_bounds_.data(), h_routed_tiles_.data());
-    if (hipMemcpyAsync(d_routed_rows_, h_routed_rows_.data(),
-                       n_slots * sizeof(std::int32_t), hipMemcpyHostToDevice,
-                       stream_) != hipSuccess ||
-        hipMemcpyAsync(d_routed_bounds_, h_routed_bounds_.data(),
-                       (cfg.n_expert + 1) * sizeof(std::int32_t),
-                       hipMemcpyHostToDevice, stream_) != hipSuccess ||
-        hipMemcpyAsync(d_routed_tiles_, h_routed_tiles_.data(),
-                       n_tiles * sizeof(std::int32_t), hipMemcpyHostToDevice,
-                       stream_) != hipSuccess) {
-      if (error) *error = "ling32air: failed to upload MTP routed plan";
+    const std::uint32_t n_tiles = (n_slots / 128u) + cfg.n_expert;
+    if (!CheckKernel(
+            ling32_f16_routed_plan_gpu(d_expert_ids_, n_slots, cfg.n_expert,
+                                       d_routed_rows_, d_routed_bounds_,
+                                       d_routed_tiles_, n_tiles,
+                                       d_routed_cursors_, stream_),
+            "mtp_routed_plan_gpu", error)) {
       return false;
     }
     if (!CheckKernel(
@@ -732,19 +813,19 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
                               cfg.d_ff_exp, cfg.d_model, stream_),
             "mtp_f16_routed_gu", error) ||
         !CheckKernel(
-            ling32_f16_routed(M.ffn_down_exps.type, M.ffn_down_exps.ptr,
-                              nullptr, M.exp_down_bytes, d_exp_mid_h_, 1,
-                              d_routed_rows_, d_routed_bounds_, d_routed_tiles_,
-                              n_tiles, nullptr, 0.0f, d_exp_out_, cfg.d_model,
-                              cfg.d_ff_exp, stream_),
+            ling32_f16_routed_f16(M.ffn_down_exps.type, M.ffn_down_exps.ptr,
+                                  M.exp_down_bytes, d_exp_mid_h_, 1,
+                                  d_routed_rows_, d_routed_bounds_,
+                                  d_routed_tiles_, n_tiles, d_exp_out_h_,
+                                  cfg.d_model, cfg.d_ff_exp, stream_),
             "mtp_f16_routed_down", error) ||
-        !CheckKernel(ling32_sum_slots_add(d_exp_out_, d_hidden_, n,
-                                          cfg.n_expert_used, cfg.d_model,
-                                          stream_),
+        !CheckKernel(ling32_sum_slots_add_f16(d_exp_out_h_, d_hidden_, n,
+                                              cfg.n_expert_used, cfg.d_model,
+                                              stream_),
                      "mtp_sum_slots_add", error) ||
         !LaunchProjPair(M.ffn_gate_shexp, d_q_, cfg.d_ff_shexp, M.ffn_up_shexp,
                         d_ffn_mid_, cfg.d_ff_shexp, d_norm_, norm_h,
-                        cfg.d_model, n, d_gemv_scratch_, stream_,
+                        cfg.d_model, n, d_gemv_scratch_, blas, stream_,
                         "mtp_shexp_gu", error) ||
         !CheckKernel(ling32_swiglu_clamp_f16(d_q_, d_ffn_mid_, nullptr,
                                              d_ffn_mid_h_, n, cfg.d_ff_shexp,
@@ -801,8 +882,8 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
     }
     if (want_argmax) {
       if (!LaunchProj(model_.output(), h_dst, nullptr, d_logits_, cfg.n_vocab,
-                      cfg.d_model, 1, d_gemv_scratch_, stream_, "mtp_lm_head",
-                      error) ||
+                      cfg.d_model, 1, d_gemv_scratch_, blas, stream_,
+                      "mtp_lm_head", error) ||
           !CheckKernel(ling32_argmax(d_logits_, 1, cfg.n_vocab, d_argmax_,
                                      stream_),
                        "mtp_argmax", error)) {
@@ -825,7 +906,7 @@ bool Session::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
                        std::vector<std::int32_t>* out_drafts,
                        std::string* error) {
   out_drafts->clear();
-  if (!model_.has_mtp() || max_drafts == 0 || position_ == 0) return true;
+  if (!enable_mtp_ || max_drafts == 0 || position_ == 0) return true;
   const std::uint32_t room =
       position_ + 1 < max_context_ ? max_context_ - position_ - 1 : 0;
   const std::uint32_t count =
@@ -928,7 +1009,7 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
   }
 
   // 2. Sync MTP KV cache for accepted tokens and update d_pending_h_.
-  if (model_.has_mtp()) {
+  if (enable_mtp_) {
     const std::size_t row_bytes =
         static_cast<std::size_t>(cfg.d_model) * sizeof(float);
     const bool anchor_already_exact =
@@ -996,10 +1077,23 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   const auto& cfg = model_.config();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   const bool batched = (n > kDecodeMax);
+  auto blas = static_cast<hipblasHandle_t>(blas_);
+  const bool prof = batched && (std::getenv("LING32_PF_PROFILE") != nullptr);
+  double ms_kda = 0.0, ms_kda_rec = 0.0, ms_mla = 0.0, ms_ffn = 0.0,
+         ms_mtp = 0.0;
+  const auto tic = [&]() {
+    if (prof) (void)hipStreamSynchronize(stream_);
+    return std::chrono::steady_clock::now();
+  };
+  const auto toc = [&](auto t0) {
+    if (!prof) return 0.0;
+    (void)hipStreamSynchronize(stream_);
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+  };
+  const auto t_all0 = tic();
 
-  std::int32_t host_pos[kPrefillMax];
-  std::int32_t host_rope_t[kPrefillMax];
-  std::int32_t host_rope_hw[2 * kPrefillMax];
   std::int32_t cur_offset = rope_offset_;
   bool has_2d = false;
   bool need_rope_t = (cur_offset != 0);
@@ -1007,7 +1101,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
 
   for (std::uint32_t i = 0; i < n; ++i) {
     const std::uint32_t idx = pos_start + i;
-    host_pos[i] = static_cast<std::int32_t>(idx);
+    h_pos_[i] = static_cast<std::int32_t>(idx);
     const ImageSpan* hit = nullptr;
     for (const auto& s : spans) {
       if (idx >= s.first && idx < s.End()) {
@@ -1021,9 +1115,9 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       const std::uint32_t local = idx - hit->first;
       const std::int32_t y = static_cast<std::int32_t>(local / hit->width);
       const std::int32_t x = static_cast<std::int32_t>(local % hit->width);
-      host_rope_t[i] = p0;
-      host_rope_hw[2 * i] = p0 + y;
-      host_rope_hw[2 * i + 1] = p0 + x;
+      h_rope_t_[i] = p0;
+      h_rope_hw_[2 * i] = p0 + y;
+      h_rope_hw_[2 * i + 1] = p0 + x;
       has_2d = true;
       need_rope_t = true;
       if (idx + 1 == hit->End()) {
@@ -1032,16 +1126,16 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       }
     } else {
       const std::int32_t p = static_cast<std::int32_t>(idx) + cur_offset;
-      host_rope_t[i] = p;
-      host_rope_hw[2 * i] = p;
-      host_rope_hw[2 * i + 1] = p;
+      h_rope_t_[i] = p;
+      h_rope_hw_[2 * i] = p;
+      h_rope_hw_[2 * i + 1] = p;
       if (cur_offset != 0) need_rope_t = true;
     }
   }
 
   if (hipMemcpyAsync(d_tokens_, tokens.data(), n * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess ||
-      hipMemcpyAsync(d_pos_, host_pos, n * sizeof(std::int32_t),
+      hipMemcpyAsync(d_pos_, h_pos_.data(), n * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess) {
     if (error) *error = "ling32air: failed to copy chunk tokens/positions";
     return false;
@@ -1049,7 +1143,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   const std::int32_t* rope_t_ptr = nullptr;
   const std::int32_t* rope_hw_ptr = nullptr;
   if (need_rope_t) {
-    if (hipMemcpyAsync(d_rope_t_, host_rope_t, n * sizeof(std::int32_t),
+    if (hipMemcpyAsync(d_rope_t_, h_rope_t_.data(), n * sizeof(std::int32_t),
                        hipMemcpyHostToDevice, stream_) != hipSuccess) {
       if (error) *error = "ling32air: failed to copy chunk rope_t";
       return false;
@@ -1057,8 +1151,9 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     rope_t_ptr = d_rope_t_;
   }
   if (has_2d) {
-    if (hipMemcpyAsync(d_rope_hw_, host_rope_hw, 2u * n * sizeof(std::int32_t),
-                       hipMemcpyHostToDevice, stream_) != hipSuccess) {
+    if (hipMemcpyAsync(d_rope_hw_, h_rope_hw_.data(),
+                       2u * n * sizeof(std::int32_t), hipMemcpyHostToDevice,
+                       stream_) != hipSuccess) {
       if (error) *error = "ling32air: failed to copy chunk rope_hw";
       return false;
     }
@@ -1105,13 +1200,14 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     }
 
     // 2. Hybrid attention: KDA (35 layers) or Gated MLA (7 layers)
+    const auto t_att0 = tic();
     if (L.is_kda) {
       const std::uint32_t kidx = L.state_index;
       if (!LaunchProjPair(L.wq, d_q_, cfg.kda_d_inner, L.wk, d_k_,
                           cfg.kda_d_inner, d_norm_, norm_h, cfg.d_model, n,
-                          d_gemv_scratch_, stream_, "kda_qk", error) ||
+                          d_gemv_scratch_, blas, stream_, "kda_qk", error) ||
           !LaunchProj(L.wv, d_norm_, norm_h, d_v_, cfg.kda_d_inner, cfg.d_model,
-                      n, d_gemv_scratch_, stream_, "kda_v", error)) {
+                      n, d_gemv_scratch_, blas, stream_, "kda_v", error)) {
         return false;
       }
 
@@ -1124,7 +1220,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                     static_cast<const float*>(L.ssm_conv1d_v.ptr),
                     kda_conv_q_[kidx], kda_conv_k_[kidx], kda_conv_v_[kidx],
                     kda_conv_q_snaps_[kidx], kda_conv_k_snaps_[kidx],
-                    kda_conv_v_snaps_[kidx], d_q_conv_, d_k_conv_, d_v_conv_, n,
+                    kda_conv_v_snaps_[kidx], d_q_, d_k_, d_v_, n,
                     cfg.kda_d_inner, stream_),
                 "kda_conv_qkv_snap", error)) {
           return false;
@@ -1137,8 +1233,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                     static_cast<const float*>(L.ssm_conv1d_k.ptr),
                     static_cast<const float*>(L.ssm_conv1d_v.ptr),
                     kda_conv_q_[kidx], kda_conv_k_[kidx], kda_conv_v_[kidx],
-                    d_q_conv_, d_k_conv_, d_v_conv_, n, cfg.kda_d_inner,
-                    stream_),
+                    d_q_, d_k_, d_v_, n, cfg.kda_d_inner, stream_),
                 "kda_conv_qkv", error)) {
           return false;
         }
@@ -1146,17 +1241,17 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
 
       if (!LaunchProjPair(L.ssm_f_a, d_f_a_, cfg.kda_d_inner, L.ssm_g_a, d_g_a_,
                           cfg.kda_d_inner, d_norm_, norm_h, cfg.d_model, n,
-                          d_gemv_scratch_, stream_, "kda_fg", error) ||
+                          d_gemv_scratch_, blas, stream_, "kda_fg", error) ||
           !LaunchProj(L.ssm_beta, d_norm_, norm_h, d_beta_, cfg.n_head,
-                      cfg.d_model, n, d_gemv_scratch_, stream_, "kda_beta",
-                      error)) {
+                      cfg.d_model, n, d_gemv_scratch_, blas, stream_,
+                      "kda_beta", error)) {
         return false;
       }
 
       if (save_kda_snaps) {
         if (!CheckKernel(
                 ling32_kda_recurrence_snap(
-                    d_q_conv_, d_k_conv_, d_v_conv_, d_f_a_,
+                    d_q_, d_k_, d_v_, d_f_a_,
                     static_cast<const float*>(L.ssm_dt_b.ptr),
                     static_cast<const float*>(L.ssm_a.ptr), d_beta_, d_g_a_,
                     static_cast<const float*>(L.ssm_norm.ptr), kda_state_[kidx],
@@ -1166,9 +1261,10 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           return false;
         }
       } else {
+        const auto t_rec0 = tic();
         if (!CheckKernel(
                 ling32_kda_recurrence(
-                    d_q_conv_, d_k_conv_, d_v_conv_, d_f_a_,
+                    d_q_, d_k_, d_v_, d_f_a_,
                     static_cast<const float*>(L.ssm_dt_b.ptr),
                     static_cast<const float*>(L.ssm_a.ptr), d_beta_, d_g_a_,
                     static_cast<const float*>(L.ssm_norm.ptr), kda_state_[kidx],
@@ -1177,19 +1273,34 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                 "kda_recurrence", error)) {
           return false;
         }
+        ms_kda_rec += toc(t_rec0);
       }
 
-      if (!LaunchProjAdd(L.wo, d_attn_out_, nullptr, d_hidden_, d_hidden_,
-                         cfg.d_model, cfg.kda_d_inner, n, d_gemv_scratch_,
-                         stream_, "kda_wo_add", error)) {
-        return false;
+      if (batched) {
+        if (!CheckKernel(ling32_cast_f32_to_f16(
+                             d_attn_out_, d_ffn_mid_h_,
+                             static_cast<std::uint64_t>(n) * cfg.kda_d_inner,
+                             stream_),
+                         "kda_cast_attn_out", error) ||
+            !LaunchProjAdd(L.wo, nullptr, d_ffn_mid_h_, d_hidden_, d_hidden_,
+                           cfg.d_model, cfg.kda_d_inner, n, d_gemv_scratch_,
+                           stream_, "kda_wo_add", error)) {
+          return false;
+        }
+      } else {
+        if (!LaunchProjAdd(L.wo, d_attn_out_, nullptr, d_hidden_, d_hidden_,
+                           cfg.d_model, cfg.kda_d_inner, n, d_gemv_scratch_,
+                           stream_, "kda_wo_add", error)) {
+          return false;
+        }
       }
+      ms_kda += toc(t_att0);
     } else {
       const std::uint32_t midx = L.state_index;
       const std::uint32_t q_total = cfg.n_head * cfg.qk_head_dim;  // 6144
       if (!LaunchProjPair(L.wq, d_q_, q_total, L.wkv_a_mqa, d_kva_, cfg.mla_dk,
                           d_norm_, norm_h, cfg.d_model, n, d_gemv_scratch_,
-                          stream_, "mla_q_kva", error)) {
+                          blas, stream_, "mla_q_kva", error)) {
         return false;
       }
 
@@ -1203,68 +1314,144 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         return false;
       }
 
-      if (!LaunchGrouped(L.wk_b, d_q_, d_q_abs_, cfg.kv_lora_rank,
-                         cfg.qk_nope_head_dim, cfg.n_head, n, q_total,
-                         cfg.qk_head_dim,
-                         static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk,
-                         cfg.mla_dk, stream_, "mla_wk_b", error)) {
-        return false;
-      }
-
-      if (!CheckKernel(
-              ling32_mrope_neox(
-                  d_q_, q_rope_t, rope_hw_ptr, n, cfg.n_head, q_total,
-                  cfg.qk_head_dim, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim,
-                  cfg.rope_freq_base, d_q_abs_ + cfg.kv_lora_rank,
-                  static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk,
-                  cfg.mla_dk, stream_),
-              "mla_q_mrope", error)) {
-        return false;
-      }
-
-      for (std::uint32_t off = 0; off < n; off += kMlaAttnSlice) {
-        const std::uint32_t sn = std::min(kMlaAttnSlice, n - off);
+      if (batched && L.wk_b_f16.ptr != nullptr && L.wv_b_f16.ptr != nullptr) {
+        // Non-absorbed causal FP16 WMMA Flash-MLA over 4096-row KV strips.
         if (!CheckKernel(
-                ling32_mla_attention(
-                    d_q_abs_ + static_cast<std::size_t>(off) * cfg.n_head *
-                                   cfg.mla_dk,
-                    mla_kv_[midx], max_context_, d_pos_ + off, mla_scale,
-                    d_mla_ctx_ + static_cast<std::size_t>(off) * cfg.n_head *
-                                     cfg.kv_lora_rank,
-                    sn, cfg.n_head, cfg.mla_dk, cfg.kv_lora_rank, d_mla_work_,
-                    mla_work_floats_, stream_),
-                "mla_attention", error)) {
+                ling32_mrope_neox(d_q_, q_rope_t, rope_hw_ptr, n, cfg.n_head,
+                                  q_total, cfg.qk_head_dim,
+                                  cfg.qk_nope_head_dim, cfg.qk_rope_head_dim,
+                                  cfg.rope_freq_base, nullptr, 0, 0, stream_),
+                "mla_q_mrope_inplace", error) ||
+            !CheckKernel(
+                ling32_cast_f32_to_f16(d_q_, d_mla_q16_,
+                                       static_cast<std::uint64_t>(n) * q_total,
+                                       stream_),
+                "mla_cast_q16", error)) {
+          return false;
+        }
+
+        const std::uint32_t total_kv = pos_start + n;
+        const float one = 1.0f;
+        const float zero = 0.0f;
+        const int kv_out_dim =
+            static_cast<int>(cfg.n_head * cfg.qk_nope_head_dim);  // 4096
+        const int kv_in_dim = static_cast<int>(cfg.kv_lora_rank);  // 512
+        const int cache_ld = static_cast<int>(cfg.mla_dk);         // 576
+        for (std::uint32_t kv_start = 0; kv_start < total_kv;
+             kv_start += kMlaPrefillStripKv) {
+          const std::uint32_t kv_rows =
+              std::min(kMlaPrefillStripKv, total_kv - kv_start);
+          const std::uint16_t* kv_ptr =
+              mla_kv_[midx] + static_cast<std::size_t>(kv_start) * cfg.mla_dk;
+          if (hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, kv_out_dim,
+                            static_cast<int>(kv_rows), kv_in_dim, &one,
+                            L.wk_b_f16.ptr, HIP_R_16F, kv_in_dim, kv_ptr,
+                            HIP_R_16F, cache_ld, &zero, d_mla_kn16_, HIP_R_16F,
+                            kv_out_dim, HIPBLAS_COMPUTE_32F,
+                            HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS ||
+              hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, kv_out_dim,
+                            static_cast<int>(kv_rows), kv_in_dim, &one,
+                            L.wv_b_f16.ptr, HIP_R_16F, kv_in_dim, kv_ptr,
+                            HIP_R_16F, cache_ld, &zero, d_mla_v16_, HIP_R_16F,
+                            kv_out_dim, HIPBLAS_COMPUTE_32F,
+                            HIPBLAS_GEMM_DEFAULT) != HIPBLAS_STATUS_SUCCESS) {
+            if (error) *error = "ling32air: Flash-MLA KV decompress failed";
+            return false;
+          }
+          const int merge_in = (kv_start > 0) ? 1 : 0;
+          const int normalize_out =
+              (kv_start + kv_rows >= total_kv) ? 1 : 0;
+          if (!CheckKernel(
+                  ling32_mla_pack_k16(d_mla_kn16_, mla_kv_[midx], kv_start,
+                                      kv_rows, d_mla_k16_, stream_),
+                  "mla_pack_k16", error) ||
+              !CheckKernel(
+                  ling32_mla_prefill_wmma(d_mla_q16_, d_mla_k16_, d_mla_v16_,
+                                          d_attn_out_, d_mla_m_, d_mla_l_, n,
+                                          pos_start, kv_start, kv_rows,
+                                          mla_scale, merge_in, normalize_out,
+                                          stream_),
+                  "mla_prefill_wmma", error)) {
+            return false;
+          }
+        }
+      } else {
+        if (!LaunchGrouped(L.wk_b, d_q_, d_q_abs_, cfg.kv_lora_rank,
+                           cfg.qk_nope_head_dim, cfg.n_head, n, q_total,
+                           cfg.qk_head_dim,
+                           static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk,
+                           cfg.mla_dk, stream_, "mla_wk_b", error) ||
+            !CheckKernel(
+                ling32_mrope_neox(
+                    d_q_, q_rope_t, rope_hw_ptr, n, cfg.n_head, q_total,
+                    cfg.qk_head_dim, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim,
+                    cfg.rope_freq_base, d_q_abs_ + cfg.kv_lora_rank,
+                    static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk,
+                    cfg.mla_dk, stream_),
+                "mla_q_mrope", error)) {
+          return false;
+        }
+
+        for (std::uint32_t off = 0; off < n; off += kMlaAttnSlice) {
+          const std::uint32_t sn = std::min(kMlaAttnSlice, n - off);
+          if (!CheckKernel(
+                  ling32_mla_attention(
+                      d_q_abs_ + static_cast<std::size_t>(off) * cfg.n_head *
+                                     cfg.mla_dk,
+                      mla_kv_[midx], max_context_, d_pos_ + off, mla_scale,
+                      d_mla_ctx_ + static_cast<std::size_t>(off) * cfg.n_head *
+                                       cfg.kv_lora_rank,
+                      sn, cfg.n_head, cfg.mla_dk, cfg.kv_lora_rank, d_mla_work_,
+                      mla_work_floats_, stream_),
+                  "mla_attention", error)) {
+            return false;
+          }
+        }
+
+        if (!LaunchGrouped(
+                L.wv_b, d_mla_ctx_, d_attn_out_, cfg.v_head_dim,
+                cfg.kv_lora_rank, cfg.n_head, n,
+                static_cast<std::uint64_t>(cfg.n_head) * cfg.kv_lora_rank,
+                cfg.kv_lora_rank,
+                static_cast<std::uint64_t>(cfg.n_head) * cfg.v_head_dim,
+                cfg.v_head_dim, stream_, "mla_wv_b", error)) {
           return false;
         }
       }
 
-      if (!LaunchGrouped(
-              L.wv_b, d_mla_ctx_, d_attn_out_, cfg.v_head_dim, cfg.kv_lora_rank,
-              cfg.n_head, n,
-              static_cast<std::uint64_t>(cfg.n_head) * cfg.kv_lora_rank,
-              cfg.kv_lora_rank,
-              static_cast<std::uint64_t>(cfg.n_head) * cfg.v_head_dim,
-              cfg.v_head_dim, stream_, "mla_wv_b", error)) {
-        return false;
-      }
-
       if (!LaunchProj(L.attn_gate, d_norm_, norm_h, d_beta_, cfg.n_head,
-                      cfg.d_model, n, d_gemv_scratch_, stream_, "mla_attn_gate",
-                      error) ||
+                      cfg.d_model, n, d_gemv_scratch_, blas, stream_,
+                      "mla_attn_gate", error) ||
           !CheckKernel(ling32_head_gate_mul(d_attn_out_, d_beta_, n, cfg.n_head,
                                             cfg.v_head_dim, stream_),
                        "mla_head_gate_mul", error)) {
         return false;
       }
 
-      if (!LaunchProjAdd(L.wo, d_attn_out_, nullptr, d_hidden_, d_hidden_,
-                         cfg.d_model, cfg.n_head * cfg.v_head_dim, n,
-                         d_gemv_scratch_, stream_, "mla_wo_add", error)) {
-        return false;
+      if (batched) {
+        if (!CheckKernel(
+                ling32_cast_f32_to_f16(
+                    d_attn_out_, d_ffn_mid_h_,
+                    static_cast<std::uint64_t>(n) * cfg.n_head * cfg.v_head_dim,
+                    stream_),
+                "mla_cast_attn_out", error) ||
+            !LaunchProjAdd(L.wo, nullptr, d_ffn_mid_h_, d_hidden_, d_hidden_,
+                           cfg.d_model, cfg.n_head * cfg.v_head_dim, n,
+                           d_gemv_scratch_, stream_, "mla_wo_add", error)) {
+          return false;
+        }
+      } else {
+        if (!LaunchProjAdd(L.wo, d_attn_out_, nullptr, d_hidden_, d_hidden_,
+                           cfg.d_model, cfg.n_head * cfg.v_head_dim, n,
+                           d_gemv_scratch_, stream_, "mla_wo_add", error)) {
+          return false;
+        }
       }
+      ms_mla += toc(t_att0);
     }
 
     // 3. Pre-FFN RMSNorm (+ FP16 cast once when batched)
+    const auto t_ffn0 = tic();
     if (!CheckKernel(
             ling32_rms_norm(d_hidden_, static_cast<const float*>(L.ffn_norm.ptr),
                             d_norm_, n, cfg.d_model, cfg.d_model,
@@ -1287,7 +1474,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       if (batched) {
         if (!LaunchProjPair(L.ffn_gate, d_q_, cfg.d_ff, L.ffn_up, d_ffn_mid_,
                             cfg.d_ff, d_norm_, norm_h, cfg.d_model, n,
-                            d_gemv_scratch_, stream_, "dense_ffn_gu", error) ||
+                            d_gemv_scratch_, blas, stream_, "dense_ffn_gu",
+                            error) ||
             !CheckKernel(ling32_swiglu_clamp_f16(d_q_, d_ffn_mid_, nullptr,
                                                  d_ffn_mid_h_, n, cfg.d_ff,
                                                  0.0f, stream_),
@@ -1309,10 +1497,10 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           }
         } else {
           if (!LaunchProj(L.ffn_gate, d_norm_, nullptr, d_q_, cfg.d_ff,
-                          cfg.d_model, n, d_gemv_scratch_, stream_,
+                          cfg.d_model, n, d_gemv_scratch_, blas, stream_,
                           "dense_ffn_gate", error) ||
               !LaunchProj(L.ffn_up, d_norm_, nullptr, d_ffn_mid_, cfg.d_ff,
-                          cfg.d_model, n, d_gemv_scratch_, stream_,
+                          cfg.d_model, n, d_gemv_scratch_, blas, stream_,
                           "dense_ffn_up", error) ||
               !CheckKernel(ling32_swiglu_clamp(d_q_, d_ffn_mid_, nullptr,
                                                d_ffn_mid_, n, cfg.d_ff, 0.0f,
@@ -1329,8 +1517,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       }
     } else {
       if (!LaunchProj(L.ffn_gate_inp, d_norm_, norm_h, d_router_logits_,
-                      cfg.n_expert, cfg.d_model, n, d_gemv_scratch_, stream_,
-                      "moe_router", error) ||
+                      cfg.n_expert, cfg.d_model, n, d_gemv_scratch_, blas,
+                      stream_, "moe_router", error) ||
           !CheckKernel(
               ling32_route_grouped(
                   d_router_logits_,
@@ -1343,26 +1531,13 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       }
 
       if (batched) {
-        if (hipMemcpyAsync(h_expert_ids_.data(), d_expert_ids_,
-                           n_slots * sizeof(std::int32_t),
-                           hipMemcpyDeviceToHost, stream_) != hipSuccess ||
-            hipStreamSynchronize(stream_) != hipSuccess) {
-          if (error) *error = "ling32air: failed to copy router ids";
-          return false;
-        }
-        const std::uint32_t n_tiles = ling32_f16_routed_plan(
-            h_expert_ids_.data(), n_slots, cfg.n_expert, h_routed_rows_.data(),
-            h_routed_bounds_.data(), h_routed_tiles_.data());
-        if (hipMemcpyAsync(d_routed_rows_, h_routed_rows_.data(),
-                           n_slots * sizeof(std::int32_t),
-                           hipMemcpyHostToDevice, stream_) != hipSuccess ||
-            hipMemcpyAsync(d_routed_bounds_, h_routed_bounds_.data(),
-                           (cfg.n_expert + 1) * sizeof(std::int32_t),
-                           hipMemcpyHostToDevice, stream_) != hipSuccess ||
-            hipMemcpyAsync(d_routed_tiles_, h_routed_tiles_.data(),
-                           n_tiles * sizeof(std::int32_t),
-                           hipMemcpyHostToDevice, stream_) != hipSuccess) {
-          if (error) *error = "ling32air: failed to upload routed plan";
+        const std::uint32_t n_tiles = (n_slots / 128u) + cfg.n_expert;
+        if (!CheckKernel(
+                ling32_f16_routed_plan_gpu(d_expert_ids_, n_slots, cfg.n_expert,
+                                           d_routed_rows_, d_routed_bounds_,
+                                           d_routed_tiles_, n_tiles,
+                                           d_routed_cursors_, stream_),
+                "moe_routed_plan_gpu", error)) {
           return false;
         }
 
@@ -1404,24 +1579,23 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         }
 
         if (!CheckKernel(
-                ling32_f16_routed(L.ffn_down_exps.type, L.ffn_down_exps.ptr,
-                                  nullptr, L.exp_down_bytes, d_exp_mid_h_, 1,
-                                  d_routed_rows_, d_routed_bounds_,
-                                  d_routed_tiles_, n_tiles, nullptr, 0.0f,
-                                  d_exp_out_, cfg.d_model, cfg.d_ff_exp,
-                                  stream_),
+                ling32_f16_routed_f16(L.ffn_down_exps.type, L.ffn_down_exps.ptr,
+                                      L.exp_down_bytes, d_exp_mid_h_, 1,
+                                      d_routed_rows_, d_routed_bounds_,
+                                      d_routed_tiles_, n_tiles, d_exp_out_h_,
+                                      cfg.d_model, cfg.d_ff_exp, stream_),
                 "moe_f16_routed_down", error) ||
-            !CheckKernel(ling32_sum_slots_add(d_exp_out_, d_hidden_, n,
-                                              cfg.n_expert_used, cfg.d_model,
-                                              stream_),
+            !CheckKernel(ling32_sum_slots_add_f16(d_exp_out_h_, d_hidden_, n,
+                                                  cfg.n_expert_used,
+                                                  cfg.d_model, stream_),
                          "moe_sum_slots_add", error)) {
           return false;
         }
 
         if (!LaunchProjPair(L.ffn_gate_shexp, d_q_, cfg.d_ff_shexp,
                             L.ffn_up_shexp, d_ffn_mid_, cfg.d_ff_shexp, d_norm_,
-                            norm_h, cfg.d_model, n, d_gemv_scratch_, stream_,
-                            "shexp_gu", error) ||
+                            norm_h, cfg.d_model, n, d_gemv_scratch_, blas,
+                            stream_, "shexp_gu", error) ||
             !CheckKernel(ling32_swiglu_clamp_f16(d_q_, d_ffn_mid_, nullptr,
                                                  d_ffn_mid_h_, n,
                                                  cfg.d_ff_shexp, L.clamp_shexp,
@@ -1494,10 +1668,10 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           }
         } else {
           if (!LaunchProj(L.ffn_gate_shexp, d_norm_, nullptr, d_exp_gate_,
-                          cfg.d_ff_shexp, cfg.d_model, n, d_gemv_scratch_,
+                          cfg.d_ff_shexp, cfg.d_model, n, d_gemv_scratch_, blas,
                           stream_, "shexp_gate", error) ||
               !LaunchProj(L.ffn_up_shexp, d_norm_, nullptr, d_exp_up_,
-                          cfg.d_ff_shexp, cfg.d_model, n, d_gemv_scratch_,
+                          cfg.d_ff_shexp, cfg.d_model, n, d_gemv_scratch_, blas,
                           stream_, "shexp_up", error) ||
               !CheckKernel(ling32_swiglu_clamp(d_exp_gate_, d_exp_up_, nullptr,
                                                d_ffn_mid_, n, cfg.d_ff_shexp,
@@ -1514,11 +1688,12 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         }
       }
     }
+    ms_ffn += toc(t_ffn0);
   }
 
   // Compute post-output_norm hidden states for all tokens in chunk (used for
-  // LM head AND MTP h_nextn).
-  const bool need_all_h = model_.has_mtp() || compute_all_logits;
+  // LM head AND MTP h_nextn when MTP is active).
+  const bool need_all_h = enable_mtp_ || compute_all_logits;
   if (need_all_h) {
     if (!CheckKernel(
             ling32_rms_norm(d_hidden_,
@@ -1532,7 +1707,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
 
   if (compute_all_logits) {
     if (!LaunchProj(model_.output(), d_h_nextn_, nullptr, d_verify_logits_,
-                    cfg.n_vocab, cfg.d_model, n, d_gemv_scratch_, stream_,
+                    cfg.n_vocab, cfg.d_model, n, d_gemv_scratch_, blas, stream_,
                     "verify_lm_head", error)) {
       return false;
     }
@@ -1549,7 +1724,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   }
 
   // Normal Evaluate path: compute last token logits first (before MTP reuses
-  // d_hidden_), then advance MTP KV cache and d_pending_h_.
+  // d_hidden_), then advance MTP KV cache and d_pending_h_ if enabled.
   if (compute_last_logits) {
     const float* last_norm = nullptr;
     if (need_all_h) {
@@ -1569,7 +1744,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     }
 
     if (!LaunchProj(model_.output(), last_norm, nullptr, d_logits_, cfg.n_vocab,
-                    cfg.d_model, 1, d_gemv_scratch_, stream_, "lm_head",
+                    cfg.d_model, 1, d_gemv_scratch_, blas, stream_, "lm_head",
                     error)) {
       return false;
     }
@@ -1584,7 +1759,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   }
 
   // Advance MTP KV cache for this committed chunk and update d_pending_h_.
-  if (model_.has_mtp()) {
+  if (enable_mtp_) {
+    const auto t_mtp0 = tic();
     const std::size_t row_bytes =
         static_cast<std::size_t>(cfg.d_model) * sizeof(float);
     if (hipMemcpyAsync(d_h_shift_, d_pending_h_, row_bytes,
@@ -1612,9 +1788,20 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       if (error) *error = "ling32air: failed to save pending_h";
       return false;
     }
+    ms_mtp += toc(t_mtp0);
   }
 
   rope_offset_ = cur_offset;
+
+  if (prof) {
+    const double ms_all = toc(t_all0);
+    std::fprintf(stderr,
+                 "[ling32_pf n=%u pos=%u] total=%.1f ms (%.0f tok/s) "
+                 "kda=%.1f (rec=%.1f) mla=%.1f ffn=%.1f mtp=%.1f\n",
+                 n, pos_start, ms_all,
+                 ms_all > 0.0 ? (1000.0 * n / ms_all) : 0.0, ms_kda, ms_kda_rec,
+                 ms_mla, ms_ffn, ms_mtp);
+  }
 
   if (compute_last_logits) {
     if (hipStreamSynchronize(stream_) != hipSuccess) {

@@ -56,6 +56,10 @@ int ling32_sum_slots(const float* y, float* out, uint32_t n, uint32_t k,
 int ling32_sum_slots_add(const float* y, float* dst, uint32_t n, uint32_t k,
                          uint32_t dim, hipStream_t stream);
 
+/* Same as ling32_sum_slots_add, reading binary16 slot outputs y_half. */
+int ling32_sum_slots_add_f16(const uint16_t* y_half, float* dst, uint32_t n,
+                             uint32_t k, uint32_t dim, hipStream_t stream);
+
 /* bailingmoe3 SwiGLU: gs = silu(gate); if (limit > 0) { gs = min(gs, limit);
  * u = clamp(up, -limit, limit); } y = gs * u (* route_w[row] if non-NULL). */
 int ling32_swiglu_clamp(const float* gate, const float* up,
@@ -96,9 +100,20 @@ int ling32_f16_routed(int type, const void* w, const void* w_up,
                       const int32_t* tiles, uint32_t n_tiles,
                       const float* route_w, float limit, void* y, uint32_t m,
                       uint32_t k, hipStream_t stream);
+int ling32_f16_routed_f16(int type, const void* w, uint64_t expert_bytes,
+                          const void* x_half, uint32_t x_div,
+                          const int32_t* rows, const int32_t* bounds,
+                          const int32_t* tiles, uint32_t n_tiles,
+                          uint16_t* y_half, uint32_t m, uint32_t k,
+                          hipStream_t stream);
 uint32_t ling32_f16_routed_plan(const int32_t* ids, uint32_t slots,
                                 uint32_t n_experts, int32_t* rows,
                                 int32_t* bounds, int32_t* tiles);
+int ling32_f16_routed_plan_gpu(const int32_t* ids, uint32_t slots,
+                               uint32_t n_experts, int32_t* rows,
+                               int32_t* bounds, int32_t* tiles,
+                               uint32_t max_tiles, int32_t* cursors,
+                               hipStream_t stream);
 
 /* Head-wise sigmoid output gate for MLA:
  * x[t, h, d] *= sigmoid(gate[t, h]) for t < n, h < heads, d < head_dim. */
@@ -233,6 +248,30 @@ int ling32_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
                          const int32_t* pos, float scale, float* out,
                          uint32_t n, uint32_t heads, uint32_t dk, uint32_t dv,
                          float* work, uint64_t work_floats, hipStream_t stream);
+
+/* Non-absorbed WMMA Flash-MLA prefill helpers (heads=32, qk_nope=128,
+ * qk_rope=64, qk_head=192, v_head=128, kv_lora=512):
+ * 1. Build FP16 wk_b_f16 [32*128][512] (transposed per head from Q8_0
+ *    [32][512][128]) and wv_b_f16 [32*128][512] (from Q8_0 [32][128][512]).
+ * 2. Pack K_nope [rows][32][128] F16 + cache[kv_start..][512..575] F16 ->
+ *    K16 [rows][32][192] F16.
+ * 3. Causal FP16 WMMA Flash-MLA over KV strip [kv_start, kv_start + kv_rows):
+ *    q16 [n][32][192], k16 [kv_rows][32][192], v16 [kv_rows][32][128],
+ *    out [n][32][128] FP32. When merge_state != 0, online-merges with
+ *    m_state/l_state [n][32] FP32 across multiple KV strips; normalize=1
+ *    divides by l_state on the final strip. */
+int ling32_mla_build_kvb_f16(const void* wk_b_q8, const void* wv_b_q8,
+                             uint16_t* wk_b_f16, uint16_t* wv_b_f16,
+                             hipStream_t stream);
+int ling32_mla_pack_k16(const uint16_t* kn16, const uint16_t* cache,
+                        uint32_t kv_start, uint32_t kv_rows, uint16_t* k16,
+                        hipStream_t stream);
+int ling32_mla_prefill_wmma(const uint16_t* q16, const uint16_t* k16,
+                            const uint16_t* v16, float* out, float* m_state,
+                            float* l_state, uint32_t n, uint32_t pos0,
+                            uint32_t kv_start, uint32_t kv_rows, float scale,
+                            int merge_in, int normalize_out,
+                            hipStream_t stream);
 
 /* ---------------------------------------------------------------------- MoE */
 

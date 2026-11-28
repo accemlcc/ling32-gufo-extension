@@ -277,36 +277,46 @@ class Session {
   std::vector<float*> kda_conv_k_;
   std::vector<float*> kda_conv_v_;
 
-  // Reusable per-chunk scratch (sized for kChunkMax = 16 tokens)
+  // Reusable per-chunk scratch (sized for kPrefillMax = 256 tokens)
   std::int32_t* d_tokens_ = nullptr;
   std::int32_t* d_pos_ = nullptr;
-  float* d_hidden_ = nullptr;         // [16][2560]
-  float* d_norm_ = nullptr;           // [16][2560]
-  float* d_q_ = nullptr;              // [16][6144] (KDA Q 4096 or MLA Q 6144)
-  float* d_k_ = nullptr;              // [16][4096]
-  float* d_v_ = nullptr;              // [16][4096]
-  float* d_q_conv_ = nullptr;         // [16][4096]
-  float* d_k_conv_ = nullptr;         // [16][4096]
-  float* d_v_conv_ = nullptr;         // [16][4096]
-  float* d_f_a_ = nullptr;            // [16][4096]
-  float* d_g_a_ = nullptr;            // [16][4096]
-  float* d_beta_ = nullptr;           // [16][32] (KDA beta or MLA head gate)
-  float* d_attn_out_ = nullptr;       // [16][4096]
-  float* d_kva_ = nullptr;            // [16][576]
-  float* d_q_abs_ = nullptr;          // [16][32][576]
-  float* d_mla_ctx_ = nullptr;        // [16][32][512]
-  float* d_mla_work_ = nullptr;       // split-K scratch
+  float* d_hidden_ = nullptr;            // [256][2560]
+  float* d_norm_ = nullptr;              // [256][2560]
+  std::uint16_t* d_norm_h_ = nullptr;    // [256][2560] FP16 for WMMA
+  float* d_q_ = nullptr;                 // [256][6144]
+  float* d_k_ = nullptr;                 // [256][4096]
+  float* d_v_ = nullptr;                 // [256][4096]
+  float* d_q_conv_ = nullptr;            // [256][4096]
+  float* d_k_conv_ = nullptr;            // [256][4096]
+  float* d_v_conv_ = nullptr;            // [256][4096]
+  float* d_f_a_ = nullptr;               // [256][4096]
+  float* d_g_a_ = nullptr;               // [256][4096]
+  float* d_beta_ = nullptr;              // [256][32]
+  float* d_attn_out_ = nullptr;          // [256][4096]
+  float* d_kva_ = nullptr;               // [256][576]
+  float* d_q_abs_ = nullptr;             // [256][32][576]
+  float* d_mla_ctx_ = nullptr;           // [256][32][512]
+  float* d_mla_work_ = nullptr;          // split-K scratch (32-tok slices)
   std::uint64_t mla_work_floats_ = 0;
-  float* d_ffn_mid_ = nullptr;        // [16][6144] (dense FFN or shared exp)
-  float* d_router_logits_ = nullptr;  // [16][512]
-  std::int32_t* d_expert_ids_ = nullptr;  // [16][8]
-  float* d_expert_w_ = nullptr;       // [16][8]
-  float* d_exp_gate_ = nullptr;       // [16*8][768]
-  float* d_exp_up_ = nullptr;         // [16*8][768]
-  float* d_exp_mid_ = nullptr;        // [16*8][768]
-  float* d_exp_out_ = nullptr;        // [16*8][2560]
-  float* d_moe_sum_ = nullptr;        // [16][2560]
-  float* d_logits_ = nullptr;         // [n_vocab]
+  float* d_ffn_mid_ = nullptr;           // [256][6144]
+  std::uint16_t* d_ffn_mid_h_ = nullptr; // [256][6144] FP16 for WMMA
+  float* d_router_logits_ = nullptr;     // [256][512]
+  std::int32_t* d_expert_ids_ = nullptr; // [256][8]
+  float* d_expert_w_ = nullptr;          // [256][8]
+  std::int32_t* d_routed_rows_ = nullptr;   // [256*8]
+  std::int32_t* d_routed_bounds_ = nullptr; // [513]
+  std::int32_t* d_routed_tiles_ = nullptr;  // [256*8 + 512]
+  std::vector<std::int32_t> h_expert_ids_;
+  std::vector<std::int32_t> h_routed_rows_;
+  std::vector<std::int32_t> h_routed_bounds_;
+  std::vector<std::int32_t> h_routed_tiles_;
+  float* d_exp_gate_ = nullptr;          // [256*8][768]
+  float* d_exp_up_ = nullptr;            // [256*8][768]
+  float* d_exp_mid_ = nullptr;           // [256*8][768]
+  std::uint16_t* d_exp_mid_h_ = nullptr; // [256*8][768] FP16 for WMMA
+  float* d_exp_out_ = nullptr;           // [256*8][2560]
+  float* d_moe_sum_ = nullptr;           // [256][2560]
+  float* d_logits_ = nullptr;            // [n_vocab]
   void* d_gemv_scratch_ = nullptr;
 
   std::vector<void*> owned_allocs_;

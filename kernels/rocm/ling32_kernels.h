@@ -42,11 +42,53 @@ int ling32_add(const float* a, const float* b, float* out, uint64_t count,
 int ling32_sum_slots(const float* y, float* out, uint32_t n, uint32_t k,
                      uint32_t dim, hipStream_t stream);
 
+/* dst[t] += sum_{s=0..k-1} y[t, s] over k slots of dim floats. */
+int ling32_sum_slots_add(const float* y, float* dst, uint32_t n, uint32_t k,
+                         uint32_t dim, hipStream_t stream);
+
 /* bailingmoe3 SwiGLU: gs = silu(gate); if (limit > 0) { gs = min(gs, limit);
  * u = clamp(up, -limit, limit); } y = gs * u (* route_w[row] if non-NULL). */
 int ling32_swiglu_clamp(const float* gate, const float* up,
                         const float* route_w, float* y, uint32_t rows,
                         uint32_t dim, float limit, hipStream_t stream);
+
+/* Same as ling32_swiglu_clamp, writing binary16 output directly for WMMA. */
+int ling32_swiglu_clamp_f16(const float* gate, const float* up,
+                            const float* route_w, uint16_t* y_half,
+                            uint32_t rows, uint32_t dim, float limit,
+                            hipStream_t stream);
+
+/* Cast FP32 buffer to binary16 buffer (count elements). */
+int ling32_cast_f32_to_f16(const float* src, uint16_t* dst, uint64_t count,
+                           hipStream_t stream);
+
+/* Batched F32 GEMM C[n][m] = A[n][k] * B[m][k]^T for prefill (any n >= 1). */
+int ling32_sgemm_nt(const float* a, const float* b, float* c, uint32_t n,
+                    uint32_t m, uint32_t k, hipStream_t stream);
+
+/* Batched FP16 WMMA projections (Q8_0, Q4_K, Q5_K, Q6_K, Q4_0; k%256==0, m%16==0). */
+#define LING32_F16_X_HALF 1u
+#define LING32_F16_OUT_HALF 2u
+
+int ling32_f16_dense(int type, const void* w, const void* x, void* out,
+                     uint32_t m, uint32_t n, uint32_t k, uint32_t groups,
+                     uint32_t io, hipStream_t stream);
+int ling32_f16_dense_add(int type, const void* w, const void* x,
+                         const float* add, void* out, uint32_t m, uint32_t n,
+                         uint32_t k, uint32_t io, hipStream_t stream);
+int ling32_f16_dense_pair(int type, const void* w1, void* out1, uint32_t m1,
+                          const void* w2, void* out2, uint32_t m2,
+                          const void* x, uint32_t n, uint32_t k, uint32_t io,
+                          hipStream_t stream);
+int ling32_f16_routed(int type, const void* w, const void* w_up,
+                      uint64_t expert_bytes, const void* x_half, uint32_t x_div,
+                      const int32_t* rows, const int32_t* bounds,
+                      const int32_t* tiles, uint32_t n_tiles,
+                      const float* route_w, float limit, void* y, uint32_t m,
+                      uint32_t k, hipStream_t stream);
+uint32_t ling32_f16_routed_plan(const int32_t* ids, uint32_t slots,
+                                uint32_t n_experts, int32_t* rows,
+                                int32_t* bounds, int32_t* tiles);
 
 /* Head-wise sigmoid output gate for MLA:
  * x[t, h, d] *= sigmoid(gate[t, h]) for t < n, h < heads, d < head_dim. */
@@ -103,6 +145,14 @@ int ling32_gemv_q4_0_grouped(const void* w, const float* x, float* y,
 int ling32_kda_conv1d_silu(const float* x_in, const float* conv_w,
                            float* conv_state, float* out, uint32_t n,
                            uint32_t d_inner, hipStream_t stream);
+
+/* Fused 3-stream causal conv1d + SiLU for Q, K, V in a single launch. */
+int ling32_kda_conv1d_silu_qkv(const float* q_in, const float* k_in,
+                               const float* v_in, const float* wq,
+                               const float* wk, const float* wv, float* sq,
+                               float* sk, float* sv, float* q_out, float* k_out,
+                               float* v_out, uint32_t n, uint32_t d_inner,
+                               hipStream_t stream);
 
 /* Fused Kimi Delta Attention (KDA) recurrence for head_dim == 128, n_heads:
  *   q, k, v:     [n][n_heads][128] (post conv1d+silu)

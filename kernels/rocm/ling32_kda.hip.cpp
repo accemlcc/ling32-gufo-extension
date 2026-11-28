@@ -50,6 +50,39 @@ __global__ void KdaConv1dSiluKernel(const float* __restrict__ x_in,
   st[2] = h2;
 }
 
+__global__ void KdaConv1dSiluQkvKernel(
+    const float* __restrict__ q_in, const float* __restrict__ k_in,
+    const float* __restrict__ v_in, const float* __restrict__ wq,
+    const float* __restrict__ wk, const float* __restrict__ wv,
+    float* __restrict__ sq, float* __restrict__ sk, float* __restrict__ sv,
+    float* __restrict__ q_out, float* __restrict__ k_out,
+    float* __restrict__ v_out, uint32_t n, uint32_t d_inner) {
+  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= d_inner) return;
+  const uint32_t which = blockIdx.y;
+  const float* x_in = which == 0 ? q_in : (which == 1 ? k_in : v_in);
+  const float* conv_w = which == 0 ? wq : (which == 1 ? wk : wv);
+  float* conv_state = which == 0 ? sq : (which == 1 ? sk : sv);
+  float* out = which == 0 ? q_out : (which == 1 ? k_out : v_out);
+
+  const float4 w4 = *reinterpret_cast<const float4*>(conv_w + (uint64_t)c * 4);
+  float* st = conv_state + (uint64_t)c * 3;
+  float h0 = st[0], h1 = st[1], h2 = st[2];
+
+  for (uint32_t t = 0; t < n; ++t) {
+    const float cur = x_in[(uint64_t)t * d_inner + c];
+    const float dot = h0 * w4.x + h1 * w4.y + h2 * w4.z + cur * w4.w;
+    out[(uint64_t)t * d_inner + c] = dot * Sigmoid(dot);
+    h0 = h1;
+    h1 = h2;
+    h2 = cur;
+  }
+
+  st[0] = h0;
+  st[1] = h1;
+  st[2] = h2;
+}
+
 // Fused KDA recurrence for head_dim == 128.
 // Grid: (n_heads), Block: (128).
 // Thread `col = threadIdx.x` owns value column `col` of state[h][col][0..127]
@@ -251,6 +284,20 @@ extern "C" int ling32_kda_conv1d_silu(const float* x_in, const float* conv_w,
   const uint32_t blocks = (d_inner + kThreads - 1) / kThreads;
   KdaConv1dSiluKernel<<<blocks, kThreads, 0, stream>>>(
       x_in, conv_w, conv_state, out, n, d_inner);
+  return Status();
+}
+
+extern "C" int ling32_kda_conv1d_silu_qkv(
+    const float* q_in, const float* k_in, const float* v_in, const float* wq,
+    const float* wk, const float* wv, float* sq, float* sk, float* sv,
+    float* q_out, float* k_out, float* v_out, uint32_t n, uint32_t d_inner,
+    hipStream_t stream) {
+  if (n == 0 || d_inner == 0) return 0;
+  constexpr uint32_t kThreads = 256;
+  const dim3 grid((d_inner + kThreads - 1) / kThreads, 3);
+  KdaConv1dSiluQkvKernel<<<grid, kThreads, 0, stream>>>(
+      q_in, k_in, v_in, wq, wk, wv, sq, sk, sv, q_out, k_out, v_out, n,
+      d_inner);
   return Status();
 }
 

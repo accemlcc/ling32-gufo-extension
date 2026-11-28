@@ -99,11 +99,11 @@ __global__ void AddKernel(const float* a, const float* b, float* out,
 }
 
 __global__ void SumSlotsKernel(const float* y, float* out, uint32_t k,
-                               uint32_t dim) {
+                               uint32_t dim, bool add_to_dst) {
   const uint32_t t = blockIdx.y;
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= dim) return;
-  float s = 0.0f;
+  float s = add_to_dst ? out[(uint64_t)t * dim + i] : 0.0f;
   const float* base = y + (uint64_t)t * k * dim + i;
   for (uint32_t j = 0; j < k; ++j) s += base[(uint64_t)j * dim];
   out[(uint64_t)t * dim + i] = s;
@@ -128,6 +128,63 @@ __global__ void SwigluClampKernel(const float* gate, const float* up,
   y[at] = v;
 }
 
+__global__ void SwigluClampF16Kernel(const float* gate, const float* up,
+                                     const float* route_w, _Float16* y,
+                                     uint32_t dim, float limit) {
+  const uint32_t r = blockIdx.y;
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= dim) return;
+  const uint64_t at = (uint64_t)r * dim + i;
+  const float g = gate[at];
+  float u = up[at];
+  float gs = g / (1.0f + expf(-g));
+  if (limit > 0.0f) {
+    u = fminf(fmaxf(u, -limit), limit);
+    gs = fminf(gs, limit);
+  }
+  float v = gs * u;
+  if (route_w) v *= route_w[r];
+  y[at] = static_cast<_Float16>(v);
+}
+
+__global__ void CastF32ToF16Kernel(const float* __restrict__ src,
+                                   _Float16* __restrict__ dst, uint64_t count) {
+  for (uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x; i < count;
+       i += (uint64_t)gridDim.x * blockDim.x) {
+    dst[i] = static_cast<_Float16>(src[i]);
+  }
+}
+
+// Tiled FP32 GEMM C[n][m] = A[n][k] * B[m][k]^T (16x16x16 tiles).
+__global__ void SgemmNtKernel(const float* __restrict__ a,
+                              const float* __restrict__ b,
+                              float* __restrict__ c, uint32_t n, uint32_t m,
+                              uint32_t k) {
+  constexpr uint32_t kT = 16;
+  __shared__ float sa[kT][kT + 1];
+  __shared__ float sb[kT][kT + 1];
+  const uint32_t tx = threadIdx.x;
+  const uint32_t ty = threadIdx.y;
+  const uint32_t row = blockIdx.y * kT + ty;  // token [0..n)
+  const uint32_t col = blockIdx.x * kT + tx;  // out dim [0..m)
+  float acc = 0.0f;
+  for (uint32_t kk = 0; kk < k; kk += kT) {
+    sa[ty][tx] =
+        (row < n && kk + tx < k) ? a[(uint64_t)row * k + kk + tx] : 0.0f;
+    // Load B[blockIdx.x*kT + ty, kk + tx] coalesced into sb[ty][tx].
+    const uint32_t brow = blockIdx.x * kT + ty;
+    sb[ty][tx] =
+        (brow < m && kk + tx < k) ? b[(uint64_t)brow * k + kk + tx] : 0.0f;
+    __syncthreads();
+#pragma unroll
+    for (uint32_t p = 0; p < kT; ++p) {
+      acc = fmaf(sa[ty][p], sb[tx][p], acc);
+    }
+    __syncthreads();
+  }
+  if (row < n && col < m) c[(uint64_t)row * m + col] = acc;
+}
+
 __global__ void HeadGateMulKernel(float* x, const float* gate, uint32_t heads,
                                   uint32_t head_dim) {
   const uint32_t t = blockIdx.y;
@@ -140,6 +197,70 @@ __global__ void HeadGateMulKernel(float* x, const float* gate, uint32_t heads,
 }
 
 // ----------------------------------------------------------------- F32 GEMV
+
+// High-occupancy vectorized float4 GEMV for F32 weights (k % 4 == 0).
+// One block of 256 threads computes `RowsPerBlock` rows:
+//   - RowsPerBlock = 1 (all 256 threads/row): optimal for small m (ssm_beta,
+//     attn_gate, m = 32 -> 32 blocks across 32 CUs).
+//   - RowsPerBlock = 4 (2 warps = 64 threads/row): optimal for medium/large m
+//     (ffn_gate_inp, m = 512 -> 128 blocks across 40 CUs, ~210 GB/s).
+template <uint32_t kRowsPerBlock, uint32_t kMaxCols>
+__global__ void __launch_bounds__(kBlock)
+    GemvF32Vec4Kernel(const float* __restrict__ w, const float* __restrict__ x,
+                      float* __restrict__ y, uint32_t m, uint32_t k,
+                      uint32_t n) {
+  constexpr uint32_t kWarpsPerRow = (kBlock / 32) / kRowsPerBlock;
+  constexpr uint32_t kThreadsPerRow = kWarpsPerRow * 32;
+  const uint32_t local_row = threadIdx.x / kThreadsPerRow;
+  const uint32_t tid_in_row = threadIdx.x % kThreadsPerRow;
+  const uint32_t row = blockIdx.x * kRowsPerBlock + local_row;
+  const uint32_t k4 = k / 4;
+
+  float acc[kMaxCols] = {};
+  if (row < m) {
+    const float4* wr =
+        reinterpret_cast<const float4*>(w + (uint64_t)row * k);
+    for (uint32_t i = tid_in_row; i < k4; i += kThreadsPerRow) {
+      const float4 wv = wr[i];
+#pragma unroll
+      for (uint32_t t = 0; t < kMaxCols; ++t) {
+        if (kMaxCols == 1 || t < n) {
+          const float4 xv =
+              reinterpret_cast<const float4*>(x + (uint64_t)t * k)[i];
+          acc[t] = fmaf(wv.x, xv.x, acc[t]);
+          acc[t] = fmaf(wv.y, xv.y, acc[t]);
+          acc[t] = fmaf(wv.z, xv.z, acc[t]);
+          acc[t] = fmaf(wv.w, xv.w, acc[t]);
+        }
+      }
+    }
+  }
+
+  __shared__ float smem[kRowsPerBlock][kWarpsPerRow][kMaxCols];
+  const uint32_t lane = tid_in_row & 31u;
+  const uint32_t sub_warp = tid_in_row >> 5u;
+#pragma unroll
+  for (uint32_t t = 0; t < kMaxCols; ++t) {
+    if (kMaxCols == 1 || t < n) {
+      const float s = WarpSum(acc[t]);
+      if (lane == 0) smem[local_row][sub_warp][t] = s;
+    }
+  }
+  __syncthreads();
+  if (tid_in_row == 0 && row < m) {
+#pragma unroll
+    for (uint32_t t = 0; t < kMaxCols; ++t) {
+      if (kMaxCols == 1 || t < n) {
+        float sum = 0.0f;
+#pragma unroll
+        for (uint32_t sw = 0; sw < kWarpsPerRow; ++sw) {
+          sum += smem[local_row][sw][t];
+        }
+        y[(uint64_t)t * m + row] = sum;
+      }
+    }
+  }
+}
 
 template <uint32_t R>
 __global__ void GemvFloatKernel(int type, const void* w, const float* x,
@@ -163,7 +284,6 @@ __global__ void GemvFloatKernel(int type, const void* w, const float* x,
         wv[j] = __uint_as_float((uint32_t)b << 16);
       }
     }
-#pragma unroll
     for (uint32_t t = 0; t < kMaxTok; ++t) {
       if (t >= n) break;
       const float xv = x[(uint64_t)t * k + i];
@@ -570,28 +690,66 @@ __global__ void RouteGroupedKernel(const float* __restrict__ logits,
     __syncthreads();
   }
 
+  // Parallel top_k selection across all 256 threads (warp + block argmax).
+  __shared__ float s_wval[8];
+  __shared__ int32_t s_widx[8];
+  __shared__ int32_t s_chosen_id[32];
+  __shared__ float s_chosen_p[32];
+
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t warp = threadIdx.x >> 5u;
+
+  for (uint32_t k = 0; k < top_k; ++k) {
+    float best_v = -INFINITY;
+    int32_t best_i = (int32_t)n_experts;
+    for (uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
+      const float v = s_sel[e];
+      if (v > best_v || (v == best_v && (int32_t)e < best_i)) {
+        best_v = v;
+        best_i = (int32_t)e;
+      }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+      const float ov = __shfl_xor(best_v, off);
+      const int32_t oi = __shfl_xor(best_i, off);
+      if (ov > best_v || (ov == best_v && oi < best_i)) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+    if (lane == 0) {
+      s_wval[warp] = best_v;
+      s_widx[warp] = best_i;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      float bv = s_wval[0];
+      int32_t bi = s_widx[0];
+      for (uint32_t w = 1; w < 8; ++w) {
+        if (s_wval[w] > bv || (s_wval[w] == bv && s_widx[w] < bi)) {
+          bv = s_wval[w];
+          bi = s_widx[w];
+        }
+      }
+      if (bi >= (int32_t)n_experts) bi = 0;
+      s_sel[bi] = -INFINITY;
+      s_chosen_id[k] = bi;
+      s_chosen_p[k] = s_prob[bi];
+    }
+    __syncthreads();
+  }
+
   if (threadIdx.x == 0) {
     int32_t* out_id = ids + (uint64_t)t * top_k;
     float* out_w = weights + (uint64_t)t * top_k;
     float sum = 0.0f;
-    for (uint32_t k = 0; k < top_k; ++k) {
-      int best = 0;
-      float best_v = -INFINITY;
-      for (uint32_t e = 0; e < n_experts; ++e) {
-        if (s_sel[e] > best_v) {
-          best_v = s_sel[e];
-          best = (int)e;
-        }
-      }
-      s_sel[best] = -INFINITY;
-      out_id[k] = best;
-      const float p = s_prob[best];
-      out_w[k] = p;
-      sum += p;
-    }
+    for (uint32_t k = 0; k < top_k; ++k) sum += s_chosen_p[k];
     const float denom = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
     const float mul = scale / denom;
-    for (uint32_t k = 0; k < top_k; ++k) out_w[k] *= mul;
+    for (uint32_t k = 0; k < top_k; ++k) {
+      out_id[k] = s_chosen_id[k];
+      out_w[k] = s_chosen_p[k] * mul;
+    }
   }
 }
 
@@ -627,7 +785,16 @@ extern "C" int ling32_sum_slots(const float* y, float* out, uint32_t n,
                                 uint32_t k, uint32_t dim, hipStream_t stream) {
   if (n == 0) return 0;
   const dim3 grid((dim + kBlock - 1) / kBlock, n);
-  SumSlotsKernel<<<grid, kBlock, 0, stream>>>(y, out, k, dim);
+  SumSlotsKernel<<<grid, kBlock, 0, stream>>>(y, out, k, dim, false);
+  return Status();
+}
+
+extern "C" int ling32_sum_slots_add(const float* y, float* dst, uint32_t n,
+                                    uint32_t k, uint32_t dim,
+                                    hipStream_t stream) {
+  if (n == 0) return 0;
+  const dim3 grid((dim + kBlock - 1) / kBlock, n);
+  SumSlotsKernel<<<grid, kBlock, 0, stream>>>(y, dst, k, dim, true);
   return Status();
 }
 
@@ -639,6 +806,37 @@ extern "C" int ling32_swiglu_clamp(const float* gate, const float* up,
   const dim3 grid((dim + kBlock - 1) / kBlock, rows);
   SwigluClampKernel<<<grid, kBlock, 0, stream>>>(gate, up, route_w, y, dim,
                                                  limit);
+  return Status();
+}
+
+extern "C" int ling32_swiglu_clamp_f16(const float* gate, const float* up,
+                                       const float* route_w, uint16_t* y_half,
+                                       uint32_t rows, uint32_t dim, float limit,
+                                       hipStream_t stream) {
+  if (rows == 0) return 0;
+  const dim3 grid((dim + kBlock - 1) / kBlock, rows);
+  SwigluClampF16Kernel<<<grid, kBlock, 0, stream>>>(
+      gate, up, route_w, reinterpret_cast<_Float16*>(y_half), dim, limit);
+  return Status();
+}
+
+extern "C" int ling32_cast_f32_to_f16(const float* src, uint16_t* dst,
+                                      uint64_t count, hipStream_t stream) {
+  if (count == 0) return 0;
+  const uint32_t blocks = static_cast<uint32_t>(
+      std::min<uint64_t>((count + kBlock - 1) / kBlock, 65535));
+  CastF32ToF16Kernel<<<blocks, kBlock, 0, stream>>>(
+      src, reinterpret_cast<_Float16*>(dst), count);
+  return Status();
+}
+
+extern "C" int ling32_sgemm_nt(const float* a, const float* b, float* c,
+                               uint32_t n, uint32_t m, uint32_t k,
+                               hipStream_t stream) {
+  if (n == 0 || m == 0 || k == 0) return 0;
+  const dim3 block(16, 16);
+  const dim3 grid((m + 15) / 16, (n + 15) / 16);
+  SgemmNtKernel<<<grid, block, 0, stream>>>(a, b, c, n, m, k);
   return Status();
 }
 
@@ -655,7 +853,29 @@ extern "C" int ling32_head_gate_mul(float* x, const float* gate, uint32_t n,
 extern "C" int ling32_gemv_float(int type, const void* w, const float* x,
                                  float* y, uint32_t m, uint32_t k, uint32_t n,
                                  hipStream_t stream) {
-  if (n == 0 || n > kMaxTok) return 1;
+  if (n == 0 || m == 0 || k == 0 || n > kMaxTok) return 1;
+  if (type == LING32_TYPE_F32 && (k & 3u) == 0) {
+    const float* wf = static_cast<const float*>(w);
+    if (m <= 64) {
+      if (n == 1) {
+        GemvF32Vec4Kernel<1, 1><<<m, kBlock, 0, stream>>>(wf, x, y, m, k, n);
+      } else if (n <= 4) {
+        GemvF32Vec4Kernel<1, 4><<<m, kBlock, 0, stream>>>(wf, x, y, m, k, n);
+      } else {
+        GemvF32Vec4Kernel<1, kMaxTok><<<m, kBlock, 0, stream>>>(wf, x, y, m, k, n);
+      }
+    } else {
+      const uint32_t blocks = (m + 3) / 4;
+      if (n == 1) {
+        GemvF32Vec4Kernel<4, 1><<<blocks, kBlock, 0, stream>>>(wf, x, y, m, k, n);
+      } else if (n <= 4) {
+        GemvF32Vec4Kernel<4, 4><<<blocks, kBlock, 0, stream>>>(wf, x, y, m, k, n);
+      } else {
+        GemvF32Vec4Kernel<4, kMaxTok><<<blocks, kBlock, 0, stream>>>(wf, x, y, m, k, n);
+      }
+    }
+    return Status();
+  }
   constexpr uint32_t kWarps = kBlock / 32;
   constexpr uint32_t kR = 4;
   const uint32_t blocks = (m + kWarps * kR - 1) / (kWarps * kR);

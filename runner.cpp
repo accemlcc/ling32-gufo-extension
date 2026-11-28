@@ -216,7 +216,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
                 .max_in_pass_checkpoints = 0,
             },
         .sampling_defaults = SamplingDefaults(),
-        .scheduling = {.pass_tokens = 256,
+        .scheduling = {.pass_tokens = 512,
                        .max_layer_groups = 1,
                        .max_yield_decode_width = 1},
     };

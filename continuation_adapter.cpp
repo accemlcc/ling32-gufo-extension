@@ -308,7 +308,7 @@ std::vector<Rows> ContinuationAdapter::PlanPrefill(const cache::Slot& slot,
   if (!state.IsValid() || first > end || end > context_) {
     throw std::invalid_argument("invalid Ling-3.2-air prefill plan");
   }
-  constexpr Rows kPass = 256;
+  constexpr Rows kPass = 512;
   std::vector<Rows> result;
   while (first < end) {
     first += std::min<Rows>(end - first, kPass);

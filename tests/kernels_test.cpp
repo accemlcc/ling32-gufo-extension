@@ -1148,6 +1148,164 @@ void TestRouteGrouped() {
   (void)hipFree(d_weights);
 }
 
+// --------------------------------------------------------- FP16 WMMA Prefill
+
+template<typename Block, typename ValFn>
+void TestF16DenseType(int type, const char* name, std::size_t qk, ValFn val_fn,
+                      std::vector<Block> (*gen_fn)(std::size_t)) {
+  const uint32_t m = 272, k = 512, n = 145;  // > 128 to hit full + tail tiles
+  auto w = gen_fn(static_cast<std::size_t>(m) * (k / qk));
+  auto x = Random(n * k, -1.0f, 1.0f);
+  auto add = Random(n * m, -1.0f, 1.0f);
+  auto* d_w = Device(w);
+  auto* d_x = Device(x);
+  auto* d_add = Device(add);
+  auto* d_y = DeviceZeros<float>(n * m);
+
+  Expect(ling32_f16_dense(type, d_w, d_x, d_y, m, n, k, 1, 0, nullptr) == 0,
+         std::string("f16_dense ") + name);
+  std::vector<double> want(n * m, 0.0);
+  for (uint32_t t = 0; t < n; ++t) {
+    for (uint32_t r = 0; r < m; ++r) {
+      double acc = 0.0;
+      for (uint32_t c = 0; c < k; ++c)
+        acc += val_fn(w, static_cast<std::size_t>(r) * k + c) * x[t * k + c];
+      want[t * m + r] = acc;
+    }
+  }
+  Near(Host(d_y, n * m), want, 5e-3, std::string("f16_dense ") + name);
+
+  Expect(ling32_f16_dense_add(type, d_w, d_x, d_add, d_y, m, n, k, 0,
+                              nullptr) == 0,
+         std::string("f16_dense_add ") + name);
+  for (std::size_t i = 0; i < want.size(); ++i) want[i] += add[i];
+  Near(Host(d_y, n * m), want, 5e-3, std::string("f16_dense_add ") + name);
+
+  (void)hipFree(d_w);
+  (void)hipFree(d_x);
+  (void)hipFree(d_add);
+  (void)hipFree(d_y);
+}
+
+void TestF16WmmaSuite() {
+  TestF16DenseType(LING32_TYPE_Q8_0, "Q8_0", 32, Q8_0Value, RandomQ8_0);
+  TestF16DenseType(LING32_TYPE_Q4_0, "Q4_0", 32, Q4_0Value, RandomQ4_0);
+  TestF16DenseType(LING32_TYPE_Q4_K, "Q4_K", 256, Q4_KValue, RandomQ4_K);
+  TestF16DenseType(LING32_TYPE_Q5_K, "Q5_K", 256, Q5_KValue, RandomQ5_K);
+  TestF16DenseType(LING32_TYPE_Q6_K, "Q6_K", 256, Q6_KValue, RandomQ6_K);
+
+  // Test routed FP16 WMMA: fused Q4_K gate+up with bailingmoe3 clamp + Q5_K down
+  const uint32_t n_exp = 16, top_k = 4, n = 40, m_mid = 128, k_in = 256,
+                 m_out = 256;
+  const uint32_t n_slots = n * top_k;
+  auto eg = RandomQ4_K(static_cast<std::size_t>(n_exp) * m_mid * (k_in / 256));
+  auto eu = RandomQ4_K(static_cast<std::size_t>(n_exp) * m_mid * (k_in / 256));
+  auto ed = RandomQ5_K(static_cast<std::size_t>(n_exp) * m_out * (m_mid / 256));
+  // Wait: down needs k % 256 == 0; use m_mid = 256!
+  (void)ed;
+  const uint32_t mid = 256;
+  eg = RandomQ4_K(static_cast<std::size_t>(n_exp) * mid * (k_in / 256));
+  eu = RandomQ4_K(static_cast<std::size_t>(n_exp) * mid * (k_in / 256));
+  ed = RandomQ5_K(static_cast<std::size_t>(n_exp) * m_out * (mid / 256));
+  auto x = Random(n * k_in, -1.0f, 1.0f);
+  std::vector<int32_t> ids(n_slots);
+  std::uniform_int_distribution<int32_t> edist(0, n_exp - 1);
+  for (auto& id : ids) id = edist(g_rng);
+  auto rw = Random(n_slots, 0.2f, 1.2f);
+
+  std::vector<int32_t> rows(n_slots), bounds(n_exp + 1), tiles(n_slots + n_exp);
+  const uint32_t n_tiles =
+      ling32_f16_routed_plan(ids.data(), n_slots, n_exp, rows.data(),
+                             bounds.data(), tiles.data());
+  tiles.resize(n_tiles);
+
+  auto* d_eg = Device(eg);
+  auto* d_eu = Device(eu);
+  auto* d_ed = Device(ed);
+  auto* d_x = Device(x);
+  auto* d_xh = DeviceZeros<uint16_t>(n * k_in);
+  auto* d_rows = Device(rows);
+  auto* d_bounds = Device(bounds);
+  auto* d_tiles = Device(tiles);
+  auto* d_rw = Device(rw);
+  auto* d_mid_h = DeviceZeros<uint16_t>(n_slots * mid);
+  auto* d_out = DeviceZeros<float>(n_slots * m_out);
+
+  Expect(ling32_cast_f32_to_f16(d_x, d_xh, n * k_in, nullptr) == 0,
+         "cast_f32_to_f16");
+  const uint64_t eb_q4 = static_cast<uint64_t>(mid) * (k_in / 256) * sizeof(BlockQ4_K);
+  const uint64_t eb_q5 = static_cast<uint64_t>(m_out) * (mid / 256) * sizeof(BlockQ5_K);
+  Expect(ling32_f16_routed(LING32_TYPE_Q4_K, d_eg, d_eu, eb_q4, d_xh, top_k,
+                           d_rows, d_bounds, d_tiles, n_tiles, d_rw, 2.0f,
+                           d_mid_h, mid, k_in, nullptr) == 0,
+         "f16_routed fused Q4_K");
+  Expect(ling32_f16_routed(LING32_TYPE_Q5_K, d_ed, nullptr, eb_q5, d_mid_h, 1,
+                           d_rows, d_bounds, d_tiles, n_tiles, nullptr, 0.0f,
+                           d_out, m_out, mid, nullptr) == 0,
+         "f16_routed Q5_K down");
+
+  std::vector<double> wmid(n_slots * mid);
+  for (uint32_t s = 0; s < n_slots; ++s) {
+    const uint32_t t = s / top_k;
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (uint32_t r = 0; r < mid; ++r) {
+      double g = 0.0, u = 0.0;
+      for (uint32_t c = 0; c < k_in; ++c) {
+        const std::size_t idx = (e * mid + r) * k_in + c;
+        g += Q4_KValue(eg, idx) * x[t * k_in + c];
+        u += Q4_KValue(eu, idx) * x[t * k_in + c];
+      }
+      wmid[s * mid + r] =
+          std::min(Silu(g), 2.0) * std::clamp(u, -2.0, 2.0) * rw[s];
+    }
+  }
+  std::vector<double> wout(n_slots * m_out, 0.0);
+  for (uint32_t s = 0; s < n_slots; ++s) {
+    const std::size_t e = static_cast<std::size_t>(ids[s]);
+    for (uint32_t r = 0; r < m_out; ++r) {
+      double acc = 0.0;
+      for (uint32_t c = 0; c < mid; ++c) {
+        acc += Q5_KValue(ed, (e * m_out + r) * mid + c) * wmid[s * mid + c];
+      }
+      wout[s * m_out + r] = acc;
+    }
+  }
+  Near(Host(d_out, n_slots * m_out), wout, 1e-2, "f16_routed Q4_K+Q5_K");
+
+  // Test sgemm_nt
+  const uint32_t sn = 37, sm = 65, sk = 130;
+  auto sa = Random(sn * sk), sb = Random(sm * sk);
+  auto* d_sa = Device(sa);
+  auto* d_sb = Device(sb);
+  auto* d_sc = DeviceZeros<float>(sn * sm);
+  Expect(ling32_sgemm_nt(d_sa, d_sb, d_sc, sn, sm, sk, nullptr) == 0,
+         "sgemm_nt");
+  std::vector<double> wsc(sn * sm, 0.0);
+  for (uint32_t i = 0; i < sn; ++i) {
+    for (uint32_t j = 0; j < sm; ++j) {
+      double acc = 0.0;
+      for (uint32_t c = 0; c < sk; ++c) acc += sa[i * sk + c] * sb[j * sk + c];
+      wsc[i * sm + j] = acc;
+    }
+  }
+  Near(Host(d_sc, sn * sm), wsc, 1e-4, "sgemm_nt");
+
+  (void)hipFree(d_eg);
+  (void)hipFree(d_eu);
+  (void)hipFree(d_ed);
+  (void)hipFree(d_x);
+  (void)hipFree(d_xh);
+  (void)hipFree(d_rows);
+  (void)hipFree(d_bounds);
+  (void)hipFree(d_tiles);
+  (void)hipFree(d_rw);
+  (void)hipFree(d_mid_h);
+  (void)hipFree(d_out);
+  (void)hipFree(d_sa);
+  (void)hipFree(d_sb);
+  (void)hipFree(d_sc);
+}
+
 }  // namespace
 
 int main() {
@@ -1162,6 +1320,7 @@ int main() {
   TestKdaSuite();
   TestMlaSuite();
   TestRouteGrouped();
+  TestF16WmmaSuite();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "ling32air_kernels_test: %d failure(s)\n", g_failures);

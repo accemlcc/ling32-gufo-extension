@@ -45,6 +45,7 @@ gufo_extension_target(
 if(TARGET gufo_ling32air_hip)
   gufo_extension_hip_sources(gufo_ling32air_hip
     SOURCES
+      kernels/rocm/ling32_f16_mm.hip.cpp
       kernels/rocm/ling32_gemv.hip.cpp
       kernels/rocm/ling32_kda.hip.cpp
       kernels/rocm/ling32_kernels.hip.cpp

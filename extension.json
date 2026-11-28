@@ -25,7 +25,7 @@
       "model_ids": [
         "Ling 3.2 Air"
       ],
-      "target": "gufo_ling32air",
+      "target": "gufo_ling32air_text",
       "entry": "ling32air_provider_register"
     }
   ],
@@ -35,6 +35,11 @@
       "requires": []
     },
     "gufo_ling32air_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_ling32air_text": {
       "requires": [
         "hip"
       ]

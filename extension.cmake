@@ -21,6 +21,11 @@ if(TARGET gufo_ling32air)
   target_include_directories(gufo_ling32air PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>"
   )
+  # Registration leaves the provider to gufo_ling32air_text in HIP builds.
+  if(ENGINE_ENABLE_HIP)
+    set_property(SOURCE "${GUFO_EXTENSION_BUILD_ROOT}/extension.cpp"
+      APPEND PROPERTY COMPILE_DEFINITIONS ENGINE_ENABLE_HIP=1)
+  endif()
 endif()
 
 # Device side: HIP kernels and runtime.
@@ -48,6 +53,24 @@ if(TARGET gufo_ling32air_hip)
     -O3 $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
   target_include_directories(gufo_ling32air_hip PUBLIC
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
+endif()
+
+# Serving runner, component cache continuation, and provider registration.
+gufo_extension_target(
+  NAME gufo_ling32air_text
+  SOURCES
+    continuation_adapter.cpp
+    provider.cpp
+    runner.cpp
+  LINK_LIBRARIES
+    gufo_ling32air_hip
+    gufo_ling32air
+    gufo_ext_runtime
+    gufo_ext_hip
+)
+if(TARGET gufo_ling32air_text)
+  target_compile_options(gufo_ling32air_text PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>)
 endif()
 
 # Probes against a model GGUF: built by `ling32air_probes`.

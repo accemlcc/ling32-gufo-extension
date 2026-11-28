@@ -195,10 +195,26 @@ class Session {
   bool Evaluate(std::span<const std::int32_t> tokens,
                 std::vector<float>* logits_out, std::string* error);
 
+  /// Evaluate `tokens`, storing the last token's logits in `LastLogits()`.
+  bool Prompt(std::span<const std::int32_t> tokens, std::string* error);
+
   /// Convenience single-token decode step returning greedy argmax token and
   /// optionally filling `logits_out`.
   bool Step(std::int32_t token, std::vector<float>* logits_out,
             std::int32_t* argmax_out, std::string* error);
+
+  /// Single-token decode step updating `LastLogits()`.
+  bool Step(std::int32_t token, std::string* error);
+
+  /// Hook invoked before overwriting KV rows `[first, end)`.
+  using WriteHook = void (*)(void*, std::uint32_t first, std::uint32_t end);
+  void SetWriteHook(WriteHook fn, void* data) noexcept {
+    write_hook_ = fn;
+    write_hook_data_ = data;
+  }
+
+  /// Prepare the session to receive a restored state of `n` tokens.
+  std::int32_t* BeginRestore(std::uint32_t n);
 
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
@@ -206,6 +222,31 @@ class Session {
   }
   [[nodiscard]] std::uint64_t state_bytes() const noexcept {
     return state_bytes_;
+  }
+  [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+  [[nodiscard]] const std::vector<std::int32_t>& History() const noexcept {
+    return history_;
+  }
+  [[nodiscard]] std::vector<float>& LastLogits() noexcept {
+    return last_logits_;
+  }
+  [[nodiscard]] const std::vector<float>& LastLogits() const noexcept {
+    return last_logits_;
+  }
+  [[nodiscard]] void* MlaKvRows(std::uint32_t mla_index) const {
+    return mla_kv_.at(mla_index);
+  }
+  [[nodiscard]] void* KdaState(std::uint32_t kda_index) const {
+    return kda_state_.at(kda_index);
+  }
+  [[nodiscard]] void* KdaConvQ(std::uint32_t kda_index) const {
+    return kda_conv_q_.at(kda_index);
+  }
+  [[nodiscard]] void* KdaConvK(std::uint32_t kda_index) const {
+    return kda_conv_k_.at(kda_index);
+  }
+  [[nodiscard]] void* KdaConvV(std::uint32_t kda_index) const {
+    return kda_conv_v_.at(kda_index);
   }
 
  private:
@@ -221,6 +262,10 @@ class Session {
   std::uint32_t position_ = 0;
   std::uint64_t state_bytes_ = 0;
   hipStream_t stream_ = nullptr;
+  WriteHook write_hook_ = nullptr;
+  void* write_hook_data_ = nullptr;
+  std::vector<std::int32_t> history_;
+  std::vector<float> last_logits_;
 
   // Persistent session state on device
   // 7 MLA layers: [max_context][576] binary16

@@ -244,7 +244,25 @@ bool Session::Reset(std::string* error) {
     }
   }
   position_ = 0;
+  history_.clear();
+  last_logits_.clear();
   return true;
+}
+
+std::int32_t* Session::BeginRestore(std::uint32_t n) {
+  history_.assign(n, 0);
+  position_ = n;
+  last_logits_.assign(model_.config().n_vocab, 0.0f);
+  return history_.data();
+}
+
+bool Session::Prompt(std::span<const std::int32_t> tokens, std::string* error) {
+  return Evaluate(tokens, &last_logits_, error);
+}
+
+bool Session::Step(std::int32_t token, std::string* error) {
+  const std::int32_t arr[1] = {token};
+  return Evaluate(std::span<const std::int32_t>(arr, 1), &last_logits_, error);
 }
 
 bool Session::Evaluate(std::span<const std::int32_t> tokens,
@@ -259,6 +277,11 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
     return false;
   }
 
+  if (write_hook_ != nullptr) {
+    write_hook_(write_hook_data_, position_,
+                position_ + static_cast<std::uint32_t>(tokens.size()));
+  }
+
   std::size_t offset = 0;
   while (offset < tokens.size()) {
     const std::size_t chunk =
@@ -271,7 +294,11 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
     }
     offset += chunk;
   }
+  history_.insert(history_.end(), tokens.begin(), tokens.end());
   position_ += static_cast<std::uint32_t>(tokens.size());
+  if (logits_out != nullptr && logits_out != &last_logits_) {
+    last_logits_ = *logits_out;
+  }
   return true;
 }
 

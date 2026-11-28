@@ -34,6 +34,16 @@ int ling32_rms_norm(const float* x, const float* weight, float* out,
                     uint32_t rows, uint32_t dim, uint32_t stride, float eps,
                     hipStream_t stream);
 
+/* Fused MTP input prep: out[r, 0:dim] = RMSNorm(e[r], enorm),
+ * out[r, dim:2*dim] = RMSNorm(h[r], hnorm). */
+int ling32_rms_norm_concat2(const float* e, const float* enorm, const float* h,
+                            const float* hnorm, float* out, uint32_t rows,
+                            uint32_t dim, float eps, hipStream_t stream);
+
+/* Row-wise argmax: out_ids[r] = argmax_{i < dim} logits[r, i]. */
+int ling32_argmax(const float* logits, uint32_t rows, uint32_t dim,
+                  int32_t* out_ids, hipStream_t stream);
+
 /* out = a + b (count floats); out may alias either. */
 int ling32_add(const float* a, const float* b, float* out, uint64_t count,
                hipStream_t stream);
@@ -154,6 +164,14 @@ int ling32_kda_conv1d_silu_qkv(const float* q_in, const float* k_in,
                                float* v_out, uint32_t n, uint32_t d_inner,
                                hipStream_t stream);
 
+/* Same as ling32_kda_conv1d_silu_qkv, saving post-token conv states for
+ * t = 0..n-2 into sq_snap/sk_snap/sv_snap (stride = d_inner * 3 floats). */
+int ling32_kda_conv1d_silu_qkv_snap(
+    const float* q_in, const float* k_in, const float* v_in, const float* wq,
+    const float* wk, const float* wv, float* sq, float* sk, float* sv,
+    float* sq_snap, float* sk_snap, float* sv_snap, float* q_out, float* k_out,
+    float* v_out, uint32_t n, uint32_t d_inner, hipStream_t stream);
+
 /* Fused Kimi Delta Attention (KDA) recurrence for head_dim == 128, n_heads:
  *   q, k, v:     [n][n_heads][128] (post conv1d+silu)
  *   f_a:         [n][n_heads][128] (post ssm_f_a matvec)
@@ -173,6 +191,16 @@ int ling32_kda_recurrence(const float* q, const float* k, const float* v,
                           float* state, float* out, uint32_t n,
                           uint32_t n_heads, float lower_bound, float eps,
                           hipStream_t stream);
+
+/* Same as ling32_kda_recurrence, saving post-token state[n_heads][128][128]
+ * for t = 0..n-2 into state_snaps + t * (n_heads * 128 * 128). */
+int ling32_kda_recurrence_snap(const float* q, const float* k, const float* v,
+                               const float* f_a, const float* dt_bias,
+                               const float* ssm_a, const float* beta_in,
+                               const float* g_a, const float* ssm_norm,
+                               float* state, float* state_snaps, float* out,
+                               uint32_t n, uint32_t n_heads, float lower_bound,
+                               float eps, hipStream_t stream);
 
 /* ---------------------------------------------------------------------- MLA */
 

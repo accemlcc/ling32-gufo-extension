@@ -410,7 +410,6 @@ __global__ void __launch_bounds__(kWave* kWaves)
   __threadfence();
   if (lane == 0) counter[tile] = 0;
   if (!valid) return;
-#pragma unroll
   for (int c = 0; c < kCols; ++c) {
     if (c >= (int)n) break;
     float total[kMats];

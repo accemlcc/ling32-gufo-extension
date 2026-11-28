@@ -9,6 +9,7 @@
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
 #include <gufo/ext/host_budget.hpp>
+#include <gufo/ext/options.hpp>
 #include <gufo/ext/text.hpp>
 #include <limits>
 #include <memory>
@@ -22,6 +23,7 @@
 
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
+#include "prompt_lookup.hpp"
 #include "runtime/ling32_runtime.hpp"
 #include "runtime/tokenizer.hpp"
 #include "text_contract.hpp"
@@ -31,10 +33,11 @@ namespace {
 
 using namespace gufo::ext;
 
-constexpr std::string_view kStateAbi = "ling32-air-gfx1151-state-v1";
-// At 32K context, 7 MLA layers take ~264 MiB + 78.6 MiB KDA = ~343 MiB/session.
+constexpr std::string_view kStateAbi = "ling32-air-gfx1151-state-v2";
+// At 32K context, 7 MLA + 1 MTP layers take ~302 MiB + 78.6 MiB KDA.
 constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::size_t kBatchTransferStreams = 8;
+constexpr std::uint32_t kDefaultMtpDrafts = 2;
 
 std::size_t CacheCeilingBytes() {
   return std::max(HostSnapshotCeilingBytes(), HostSnapshotBudgetBytes());
@@ -60,7 +63,7 @@ std::vector<std::uint8_t> CompatibilityIdentity(
            << "tokenizer=bailingmoe2-byte-bpe-v1\n"
            << "chat_template=bailing-v3-v1\n"
            << "state_abi=" << kStateAbi << '\n'
-           << "payload_layout=ling32-rocm-v1-f16-mla-f32-kda\n"
+           << "payload_layout=ling32-rocm-v2-f16-mla-mtp-f32-kda\n"
            << "numerics=ling32-v1\n"
            << "context_tokens=" << max_context << '\n'
            << "position_policy=absolute-v1\n"
@@ -88,13 +91,18 @@ class Ling32TextRunnerState final : public TextRunnerState {
   void Invalidate() noexcept override {
     (void)adapter_->Invalidate(*slot_);
     position_ = 0;
+    lookup_.Clear();
   }
 
   [[nodiscard]] Session& session() const { return *session_; }
   [[nodiscard]] std::size_t position() const noexcept { return position_; }
   void set_position(std::size_t position) noexcept { position_ = position; }
+  [[nodiscard]] lookup::PromptLookup<std::int32_t>& lookup() {
+    return lookup_;
+  }
 
  private:
+  lookup::PromptLookup<std::int32_t> lookup_;
   Session* session_{nullptr};
   cache::Adapter* adapter_{nullptr};
   cache::Slot* slot_{nullptr};
@@ -144,11 +152,13 @@ class Ling32TextRunner final : public HipTextModelRunner {
  public:
   Ling32TextRunner(std::shared_ptr<Model> model, std::string model_name,
                    std::uint32_t max_context, std::string artifact_fingerprint,
-                   std::size_t sessions)
+                   std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts)
       : model_(std::move(model)),
         model_name_(std::move(model_name)),
         max_context_(max_context),
         sessions_(sessions),
+        use_mtp_(use_mtp),
+        mtp_drafts_(mtp_drafts),
         eos_id_(model_->tokenizer().eos()),
         eot_id_(model_->tokenizer().Find(Ling32Tokens::kEndOfText)) {
     component_identity_ =
@@ -208,7 +218,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = false,
+                .multi_token_decode = true,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 1,
                 .prefix_reuse = true,
@@ -323,6 +333,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
       throw std::logic_error(
           "Ling-3.2-air reused prefix does not match checkpoint");
     }
+    RequireState(state).lookup().BeginRequest();
   }
 
   [[nodiscard]] TextPrefillStep Prefill(
@@ -339,6 +350,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
     const std::size_t consumed =
         std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
+    ling.lookup().BeginRequest();
     std::string error;
     if (!ling.session().Prompt(tokens, &error)) {
       throw std::runtime_error("Ling-3.2-air prefill failed: " + error);
@@ -372,6 +384,110 @@ class Ling32TextRunner final : public HipTextModelRunner {
     ling.set_position(ling.position() + 1);
   }
 
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    auto& ling = RequireState(state);
+    Session& session = ling.session();
+    TextDecodeStep step;
+    if (max_tokens == 0) return step;
+    if (ling.position() >= max_context_) {
+      step.stop = true;
+      return step;
+    }
+
+    sampling::SamplerState work = sampler;
+    TextDecodeSelection anchor = Select(ling, work);
+    const std::size_t room = std::min<std::size_t>(
+        {max_tokens - 1, max_context_ - ling.position() - 1,
+         Session::kVerifyMax - 1});
+
+    std::vector<std::int32_t> proposals;
+    lookup::PromptLookup<std::int32_t>::Match copy{};
+    if (!anchor.stop && room > 0 && use_mtp_) {
+      copy = Copy(ling, static_cast<std::int32_t>(anchor.token), work, room,
+                  &proposals);
+      if (proposals.empty() && mtp_drafts_ > 0 && model_->has_mtp()) {
+        std::string error;
+        const std::uint32_t want = static_cast<std::uint32_t>(
+            std::min<std::size_t>(mtp_drafts_, room));
+        if (!session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
+                              &proposals, &error)) {
+          throw std::runtime_error("Ling-3.2-air MTP draft failed: " + error);
+        }
+      }
+    }
+
+    if (anchor.stop || proposals.empty()) {
+      step.stop = anchor.stop;
+      if (anchor.stop) {
+        step.terminal_logprobs = std::move(anchor.logprobs);
+      } else {
+        const auto tok = static_cast<std::int32_t>(anchor.token);
+        step.selections.push_back(std::move(anchor));
+        std::string error;
+        if (!session.Step(tok, &error)) {
+          throw std::runtime_error("Ling-3.2-air decode failed: " + error);
+        }
+        ling.set_position(session.position());
+      }
+      sampler.CopyDrawStateFrom(work);
+      return step;
+    }
+
+    const auto anchor_tok = static_cast<std::int32_t>(anchor.token);
+    work.Accept(anchor.token);
+    step.selections.push_back(std::move(anchor));
+
+    std::vector<std::int32_t> verify_tokens;
+    verify_tokens.reserve(1 + proposals.size());
+    verify_tokens.push_back(anchor_tok);
+    verify_tokens.insert(verify_tokens.end(), proposals.begin(),
+                         proposals.end());
+
+    std::string error;
+    if (!session.VerifyTokens(verify_tokens, &error)) {
+      throw std::runtime_error("Ling-3.2-air verify failed: " + error);
+    }
+
+    std::uint32_t kept = 1;
+    for (std::uint32_t i = 0; i < proposals.size(); ++i) {
+      const auto logits = session.PassLogits(i);
+      const auto token = static_cast<std::int32_t>(work.Sample(logits));
+      if (token != proposals[i]) {
+        work.DeferSample(static_cast<sampling::TokenId>(token));
+        break;
+      }
+      auto logprobs = sampling::CollectLogprobs(
+          logits, static_cast<TextRunnerToken>(token),
+          sampler.config().logprobs);
+      if (ling.stop_at_eos() && IsStopToken(token)) {
+        step.stop = true;
+        step.terminal_logprobs = std::move(logprobs);
+        break;
+      }
+      work.Accept(static_cast<sampling::TokenId>(token));
+      ++kept;
+      step.selections.push_back({.stop = false,
+                                 .token = static_cast<TextRunnerToken>(token),
+                                 .piece = DecodeToken(token),
+                                 .logprobs = std::move(logprobs)});
+    }
+
+    if (!session.Keep(kept, &error)) {
+      throw std::runtime_error("Ling-3.2-air Keep failed: " + error);
+    }
+    ling.set_position(session.position());
+    if (copy.length != 0) {
+      ling.lookup().Observe(copy.start, proposals.size(), kept - 1);
+    }
+    sampler.CopyDrawStateFrom(work);
+    step.draft_rounds = 1;
+    step.draft_tokens = proposals.size();
+    step.draft_accepted_tokens = kept - 1;
+    return step;
+  }
+
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return RequireState(state).position();
@@ -390,6 +506,30 @@ class Ling32TextRunner final : public HipTextModelRunner {
     TextDecodeSelection selection;
     selection.stop = true;
     return selection;
+  }
+
+  lookup::PromptLookup<std::int32_t>::Match Copy(
+      Ling32TextRunnerState& ling, std::int32_t anchor,
+      const sampling::SamplerState& sampler, std::size_t cap,
+      std::vector<std::int32_t>* copies) const {
+    using Lookup = lookup::PromptLookup<std::int32_t>;
+    Lookup& lk = ling.lookup();
+    const std::vector<std::int32_t>& committed = ling.session().History();
+    if (!lk.Step(committed.size())) return {};
+    const bool sampled = !sampler.config().can_use_unmodified_argmax();
+    cap = std::min<std::size_t>(cap, Session::kVerifyMax - 1);
+    lk.Extend(committed, sampled);
+    std::size_t agreed = 0;
+    const auto match = lk.Find(
+        committed, std::span<const std::int32_t>(&anchor, 1),
+        sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch, false, &agreed);
+    if (match.length == 0) return {};
+    while (copies->size() < std::min(cap, agreed)) {
+      const std::int32_t token = committed[match.start + copies->size()];
+      copies->push_back(token);
+      if (IsStopToken(token)) break;
+    }
+    return copies->empty() ? Lookup::Match{} : match;
   }
 
   TextDecodeSelection Select(Ling32TextRunnerState& ling,
@@ -412,6 +552,8 @@ class Ling32TextRunner final : public HipTextModelRunner {
   std::string model_name_;
   std::uint32_t max_context_;
   std::size_t sessions_;
+  bool use_mtp_;
+  std::uint32_t mtp_drafts_;
   std::int32_t eos_id_;
   std::int32_t eot_id_;
   cache::Identity component_identity_;
@@ -424,8 +566,26 @@ std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
   const auto set_error = [&](std::string msg) {
     if (error != nullptr) *error = std::move(msg);
   };
+  if (options.speculative.backend != ext::TextSpeculativeBackend::kDisabled &&
+      options.speculative.backend != ext::TextSpeculativeBackend::kMtp) {
+    set_error(
+        "Ling-3.2-air uses its embedded MTP layer (blk.42): pass "
+        "--speculative mtp");
+    return nullptr;
+  }
   if (options.session_count == 0) {
     set_error("HTTP session count must be at least one");
+    return nullptr;
+  }
+
+  std::int64_t mtp_drafts_opt = kDefaultMtpDrafts;
+  if (const auto* val = ext::FindOption<std::int64_t>(
+          options.provider_options, "--mtp-drafts")) {
+    mtp_drafts_opt = *val;
+  }
+  if (mtp_drafts_opt < 1 ||
+      mtp_drafts_opt >= static_cast<std::int64_t>(Session::kVerifyMax)) {
+    set_error("--mtp-drafts must be 1 to 7");
     return nullptr;
   }
 
@@ -447,6 +607,15 @@ std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
     return nullptr;
   }
   std::shared_ptr<Model> model(std::move(loaded));
+
+  const bool use_mtp =
+      options.speculative.backend == ext::TextSpeculativeBackend::kMtp;
+  if (use_mtp && !model->has_mtp()) {
+    set_error(
+        "Ling-3.2-air: --speculative mtp requested, but GGUF has no blk.42 "
+        "MTP weights");
+    return nullptr;
+  }
 
   std::uint32_t max_context = options.max_context;
   if (max_context == 0) {
@@ -470,11 +639,12 @@ std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
         "event=ling32air_loaded resident_bytes=" +
             std::to_string(model->weight_bytes()) +
             " context=" + std::to_string(max_context) +
-            " mtp=" + (model->has_mtp() ? "yes" : "no"));
-    return std::make_shared<Ling32TextRunner>(std::move(model), name,
-                                              max_context,
-                                              std::move(model_fingerprint),
-                                              options.session_count);
+            " mtp=" + (use_mtp ? "on" : "off") +
+            " mtp_drafts=" + std::to_string(use_mtp ? mtp_drafts_opt : 0));
+    return std::make_shared<Ling32TextRunner>(
+        std::move(model), name, max_context, std::move(model_fingerprint),
+        options.session_count, use_mtp,
+        static_cast<std::uint32_t>(mtp_drafts_opt));
   } catch (const std::exception& e) {
     set_error(std::string("Ling-3.2-air runner init failed: ") + e.what());
     return nullptr;

@@ -17,7 +17,8 @@ namespace gufo::models::ling32_air {
 enum class ContinuationPart : std::uint8_t {
   kTokens,
   kMlaRows,   // One MLA layer's binary16 latent KV rows
-  kKdaState,  // All 35 KDA layers' recurrent states + Q/K/V conv histories
+  kMtpRows,   // Optional MTP (blk.42) binary16 latent KV rows
+  kKdaState,  // All 35 KDA layers' recurrent/conv states (+ MTP pending_h)
   kLogits,
   kMetadata,
 };

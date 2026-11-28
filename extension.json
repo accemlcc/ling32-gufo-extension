@@ -25,11 +25,26 @@
       "model_ids": [
         "Ling 3.2 Air"
       ],
+      "speculative": [
+        "mtp"
+      ],
       "target": "gufo_ling32air_text",
       "entry": "ling32air_provider_register"
     }
   ],
-  "options": [],
+  "options": [
+    {
+      "name": "--mtp-drafts",
+      "type": "integer",
+      "commands": [
+        "serve"
+      ],
+      "providers": [
+        "ling32air"
+      ],
+      "help": "Most tokens embedded MTP (blk.42) drafts per step, 1 to 7 (default 2)"
+    }
+  ],
   "targets": {
     "gufo_ling32air": {
       "requires": []

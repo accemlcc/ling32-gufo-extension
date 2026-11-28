@@ -55,19 +55,23 @@ __global__ void KdaConv1dSiluQkvKernel(
     const float* __restrict__ v_in, const float* __restrict__ wq,
     const float* __restrict__ wk, const float* __restrict__ wv,
     float* __restrict__ sq, float* __restrict__ sk, float* __restrict__ sv,
-    float* __restrict__ q_out, float* __restrict__ k_out,
-    float* __restrict__ v_out, uint32_t n, uint32_t d_inner) {
+    float* __restrict__ sq_snap, float* __restrict__ sk_snap,
+    float* __restrict__ sv_snap, float* __restrict__ q_out,
+    float* __restrict__ k_out, float* __restrict__ v_out, uint32_t n,
+    uint32_t d_inner) {
   const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= d_inner) return;
   const uint32_t which = blockIdx.y;
   const float* x_in = which == 0 ? q_in : (which == 1 ? k_in : v_in);
   const float* conv_w = which == 0 ? wq : (which == 1 ? wk : wv);
   float* conv_state = which == 0 ? sq : (which == 1 ? sk : sv);
+  float* snap_base = which == 0 ? sq_snap : (which == 1 ? sk_snap : sv_snap);
   float* out = which == 0 ? q_out : (which == 1 ? k_out : v_out);
 
   const float4 w4 = *reinterpret_cast<const float4*>(conv_w + (uint64_t)c * 4);
   float* st = conv_state + (uint64_t)c * 3;
   float h0 = st[0], h1 = st[1], h2 = st[2];
+  const uint64_t snap_stride = (uint64_t)d_inner * 3u;
 
   for (uint32_t t = 0; t < n; ++t) {
     const float cur = x_in[(uint64_t)t * d_inner + c];
@@ -76,11 +80,69 @@ __global__ void KdaConv1dSiluQkvKernel(
     h0 = h1;
     h1 = h2;
     h2 = cur;
+    if (snap_base != nullptr && t + 1 < n) {
+      float* dst = snap_base + (uint64_t)t * snap_stride + (uint64_t)c * 3;
+      dst[0] = h0;
+      dst[1] = h1;
+      dst[2] = h2;
+    }
   }
 
   st[0] = h0;
   st[1] = h1;
   st[2] = h2;
+}
+
+__device__ __forceinline__ void WriteStateCoalesced(float* s_matrix,
+                                                    uint32_t tid,
+                                                    const float4 (&resident)[32]) {
+  const uint32_t peer = tid & 3u;
+  const uint64_t group_row = (uint64_t)(tid & ~3u) * 128u;
+  auto* dst4 = reinterpret_cast<float4*>(s_matrix + group_row);
+#pragma unroll
+  for (int vi = 0; vi < 32; vi += 4) {
+    float ax = resident[vi].x, ay = resident[vi].y, az = resident[vi].z,
+          aw = resident[vi].w;
+    float bx = resident[vi + 1].x, by = resident[vi + 1].y,
+          bz = resident[vi + 1].z, bw = resident[vi + 1].w;
+    float cx = resident[vi + 2].x, cy = resident[vi + 2].y,
+          cz = resident[vi + 2].z, cw = resident[vi + 2].w;
+    float dx = resident[vi + 3].x, dy = resident[vi + 3].y,
+          dz = resident[vi + 3].z, dw = resident[vi + 3].w;
+    asm volatile(""
+                 : "+v"(ax), "+v"(ay), "+v"(az), "+v"(aw), "+v"(bx), "+v"(by),
+                   "+v"(bz), "+v"(bw), "+v"(cx), "+v"(cy), "+v"(cz), "+v"(cw),
+                   "+v"(dx), "+v"(dy), "+v"(dz), "+v"(dw)
+                 :
+                 : "memory");
+    const auto xchg = [&](float& l, float& r, unsigned bit) {
+      const bool other = (tid & bit) != 0;
+      const float got = __shfl_xor(other ? l : r, bit);
+      l = other ? got : l;
+      r = other ? r : got;
+    };
+    xchg(ax, bx, 1);
+    xchg(ay, by, 1);
+    xchg(az, bz, 1);
+    xchg(aw, bw, 1);
+    xchg(cx, dx, 1);
+    xchg(cy, dy, 1);
+    xchg(cz, dz, 1);
+    xchg(cw, dw, 1);
+    xchg(ax, cx, 2);
+    xchg(ay, cy, 2);
+    xchg(az, cz, 2);
+    xchg(aw, cw, 2);
+    xchg(bx, dx, 2);
+    xchg(by, dy, 2);
+    xchg(bz, dz, 2);
+    xchg(bw, dw, 2);
+    dst4[vi + peer] = float4{ax, ay, az, aw};
+    dst4[32 + vi + peer] = float4{bx, by, bz, bw};
+    dst4[64 + vi + peer] = float4{cx, cy, cz, cw};
+    dst4[96 + vi + peer] = float4{dx, dy, dz, dw};
+    asm volatile("" ::: "memory");
+  }
 }
 
 // Fused KDA recurrence for head_dim == 128.
@@ -107,6 +169,7 @@ __launch_bounds__(128, 1) __global__
                                 const float* __restrict__ g_a,
                                 const float* __restrict__ ssm_norm,
                                 float* __restrict__ state,
+                                float* __restrict__ state_snaps,
                                 float* __restrict__ out, uint32_t n,
                                 uint32_t n_heads, float lower_bound,
                                 float eps) {
@@ -221,57 +284,16 @@ __launch_bounds__(128, 1) __global__
     const float rms = rsqrtf(tot_o / 128.0f + eps);
     const float og = Sigmoid(g_a[tok_h + tid]);
     out[tok_h + tid] = (o_col * rms * norm_w) * og;
+    if (state_snaps != nullptr && t + 1 < n) {
+      const uint64_t snap_stride = (uint64_t)n_heads * 128u * 128u;
+      WriteStateCoalesced(state_snaps + (uint64_t)t * snap_stride +
+                              head_state_off,
+                          tid, resident);
+    }
     __syncthreads();
   }
 
-  // Write resident state back (coalesced 4x4 lane-group transpose).
-  const uint32_t peer = tid & 3u;
-  const uint64_t group_row = (uint64_t)(tid & ~3u) * 128u;
-  auto* dst4 = reinterpret_cast<float4*>(s_matrix + group_row);
-#pragma unroll
-  for (int vi = 0; vi < 32; vi += 4) {
-    float ax = resident[vi].x, ay = resident[vi].y, az = resident[vi].z,
-          aw = resident[vi].w;
-    float bx = resident[vi + 1].x, by = resident[vi + 1].y,
-          bz = resident[vi + 1].z, bw = resident[vi + 1].w;
-    float cx = resident[vi + 2].x, cy = resident[vi + 2].y,
-          cz = resident[vi + 2].z, cw = resident[vi + 2].w;
-    float dx = resident[vi + 3].x, dy = resident[vi + 3].y,
-          dz = resident[vi + 3].z, dw = resident[vi + 3].w;
-    asm volatile(""
-                 : "+v"(ax), "+v"(ay), "+v"(az), "+v"(aw), "+v"(bx), "+v"(by),
-                   "+v"(bz), "+v"(bw), "+v"(cx), "+v"(cy), "+v"(cz), "+v"(cw),
-                   "+v"(dx), "+v"(dy), "+v"(dz), "+v"(dw)
-                 :
-                 : "memory");
-    const auto xchg = [&](float& l, float& r, unsigned bit) {
-      const bool other = (tid & bit) != 0;
-      const float got = __shfl_xor(other ? l : r, bit);
-      l = other ? got : l;
-      r = other ? r : got;
-    };
-    xchg(ax, bx, 1);
-    xchg(ay, by, 1);
-    xchg(az, bz, 1);
-    xchg(aw, bw, 1);
-    xchg(cx, dx, 1);
-    xchg(cy, dy, 1);
-    xchg(cz, dz, 1);
-    xchg(cw, dw, 1);
-    xchg(ax, cx, 2);
-    xchg(ay, cy, 2);
-    xchg(az, cz, 2);
-    xchg(aw, cw, 2);
-    xchg(bx, dx, 2);
-    xchg(by, dy, 2);
-    xchg(bz, dz, 2);
-    xchg(bw, dw, 2);
-    dst4[vi + peer] = float4{ax, ay, az, aw};
-    dst4[32 + vi + peer] = float4{bx, by, bz, bw};
-    dst4[64 + vi + peer] = float4{cx, cy, cz, cw};
-    dst4[96 + vi + peer] = float4{dx, dy, dz, dw};
-    asm volatile("" ::: "memory");
-  }
+  WriteStateCoalesced(s_matrix, tid, resident);
 }
 
 }  // namespace
@@ -296,8 +318,22 @@ extern "C" int ling32_kda_conv1d_silu_qkv(
   constexpr uint32_t kThreads = 256;
   const dim3 grid((d_inner + kThreads - 1) / kThreads, 3);
   KdaConv1dSiluQkvKernel<<<grid, kThreads, 0, stream>>>(
-      q_in, k_in, v_in, wq, wk, wv, sq, sk, sv, q_out, k_out, v_out, n,
-      d_inner);
+      q_in, k_in, v_in, wq, wk, wv, sq, sk, sv, nullptr, nullptr, nullptr,
+      q_out, k_out, v_out, n, d_inner);
+  return Status();
+}
+
+extern "C" int ling32_kda_conv1d_silu_qkv_snap(
+    const float* q_in, const float* k_in, const float* v_in, const float* wq,
+    const float* wk, const float* wv, float* sq, float* sk, float* sv,
+    float* sq_snap, float* sk_snap, float* sv_snap, float* q_out, float* k_out,
+    float* v_out, uint32_t n, uint32_t d_inner, hipStream_t stream) {
+  if (n == 0 || d_inner == 0) return 0;
+  constexpr uint32_t kThreads = 256;
+  const dim3 grid((d_inner + kThreads - 1) / kThreads, 3);
+  KdaConv1dSiluQkvKernel<<<grid, kThreads, 0, stream>>>(
+      q_in, k_in, v_in, wq, wk, wv, sq, sk, sv, sq_snap, sk_snap, sv_snap,
+      q_out, k_out, v_out, n, d_inner);
   return Status();
 }
 
@@ -309,7 +345,20 @@ extern "C" int ling32_kda_recurrence(
     hipStream_t stream) {
   if (n == 0 || n_heads == 0) return 0;
   KdaRecurrence128Kernel<<<n_heads, 128, 0, stream>>>(
-      q, k, v, f_a, dt_bias, ssm_a, beta_in, g_a, ssm_norm, state, out, n,
-      n_heads, lower_bound, eps);
+      q, k, v, f_a, dt_bias, ssm_a, beta_in, g_a, ssm_norm, state, nullptr, out,
+      n, n_heads, lower_bound, eps);
+  return Status();
+}
+
+extern "C" int ling32_kda_recurrence_snap(
+    const float* q, const float* k, const float* v, const float* f_a,
+    const float* dt_bias, const float* ssm_a, const float* beta_in,
+    const float* g_a, const float* ssm_norm, float* state, float* state_snaps,
+    float* out, uint32_t n, uint32_t n_heads, float lower_bound, float eps,
+    hipStream_t stream) {
+  if (n == 0 || n_heads == 0) return 0;
+  KdaRecurrence128Kernel<<<n_heads, 128, 0, stream>>>(
+      q, k, v, f_a, dt_bias, ssm_a, beta_in, g_a, ssm_norm, state, state_snaps,
+      out, n, n_heads, lower_bound, eps);
   return Status();
 }

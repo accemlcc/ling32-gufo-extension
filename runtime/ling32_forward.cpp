@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <limits>
 #include <string>
@@ -70,7 +71,6 @@ bool LaunchProj(const DeviceTensor& w, const float* x_f32,
                            y, m, n, k, 1, x_h ? LING32_F16_X_HALF : 0u, stream),
           op, error);
     }
-    // Fallback: slice into kDecodeMax chunks.
     for (std::uint32_t off = 0; off < n; off += kDecodeMax) {
       const std::uint32_t sn = std::min(kDecodeMax, n - off);
       if (!LaunchProj(w, x_f32 + static_cast<std::size_t>(off) * k, nullptr,
@@ -140,8 +140,6 @@ bool LaunchGrouped(const DeviceTensor& w, const float* x, float* y,
                    std::uint32_t n, std::uint64_t x_tok, std::uint64_t x_grp,
                    std::uint64_t y_tok, std::uint64_t y_grp, hipStream_t stream,
                    const char* op, std::string* error) {
-  // For contiguous grouped matrices with k%256==0 & m%16==0 & n>16 (wv_b),
-  // use FP16 WMMA grouped dense directly!
   if (n > kDecodeMax && !IsFloatType(w.type) && k % 256 == 0 && m % 16 == 0 &&
       x_grp == k && x_tok == static_cast<std::uint64_t>(groups) * k &&
       y_grp == m && y_tok == static_cast<std::uint64_t>(groups) * m) {
@@ -149,7 +147,6 @@ bool LaunchGrouped(const DeviceTensor& w, const float* x, float* y,
         ling32_f16_dense(w.type, w.ptr, x, y, m, n, k, groups, 0u, stream), op,
         error);
   }
-  // Slice into kDecodeMax chunks when n > kDecodeMax (e.g. wk_b with k=128).
   for (std::uint32_t off = 0; off < n; off += kDecodeMax) {
     const std::uint32_t sn = std::min(kDecodeMax, n - off);
     const float* xs = x + static_cast<std::uint64_t>(off) * x_tok;
@@ -208,7 +205,7 @@ std::unique_ptr<Session> Session::Create(const Model& model,
     return nullptr;
   }
 
-  // Persistent state: 7 MLA FP16 KV caches + 35 KDA recurrent/conv states.
+  // Persistent state: 7 MLA FP16 KV caches + 1 MTP FP16 KV cache + 35 KDA.
   s->mla_kv_.resize(cfg.n_mla_layers, nullptr);
   const std::size_t mla_elems =
       static_cast<std::size_t>(max_context) * cfg.mla_dk;
@@ -218,16 +215,31 @@ std::unique_ptr<Session> Session::Create(const Model& model,
       return nullptr;
     }
   }
+  if (model.has_mtp()) {
+    if (!AllocBuf(&s->mtp_kv_, mla_elems, &s->owned_allocs_, &s->state_bytes_,
+                  error) ||
+        !AllocBuf(&s->d_pending_h_, cfg.d_model, &s->owned_allocs_,
+                  &s->state_bytes_, error)) {
+      return nullptr;
+    }
+  }
 
   s->kda_state_.resize(cfg.n_kda_layers, nullptr);
   s->kda_conv_q_.resize(cfg.n_kda_layers, nullptr);
   s->kda_conv_k_.resize(cfg.n_kda_layers, nullptr);
   s->kda_conv_v_.resize(cfg.n_kda_layers, nullptr);
+  s->kda_state_snaps_.resize(cfg.n_kda_layers, nullptr);
+  s->kda_conv_q_snaps_.resize(cfg.n_kda_layers, nullptr);
+  s->kda_conv_k_snaps_.resize(cfg.n_kda_layers, nullptr);
+  s->kda_conv_v_snaps_.resize(cfg.n_kda_layers, nullptr);
+
   const std::size_t kda_state_elems =
       static_cast<std::size_t>(cfg.n_head) * cfg.kda_head_dim *
       cfg.kda_head_dim;
   const std::size_t kda_conv_elems =
       static_cast<std::size_t>(cfg.kda_d_inner) * (cfg.ssm_d_conv - 1);
+  const std::size_t n_snaps = kVerifyMax - 1;
+
   for (std::uint32_t i = 0; i < cfg.n_kda_layers; ++i) {
     if (!AllocBuf(&s->kda_state_[i], kda_state_elems, &s->owned_allocs_,
                   &s->state_bytes_, error) ||
@@ -239,9 +251,19 @@ std::unique_ptr<Session> Session::Create(const Model& model,
                   &s->state_bytes_, error)) {
       return nullptr;
     }
+    if (!AllocBuf(&s->kda_state_snaps_[i], n_snaps * kda_state_elems,
+                  &s->owned_allocs_, nullptr, error) ||
+        !AllocBuf(&s->kda_conv_q_snaps_[i], n_snaps * kda_conv_elems,
+                  &s->owned_allocs_, nullptr, error) ||
+        !AllocBuf(&s->kda_conv_k_snaps_[i], n_snaps * kda_conv_elems,
+                  &s->owned_allocs_, nullptr, error) ||
+        !AllocBuf(&s->kda_conv_v_snaps_[i], n_snaps * kda_conv_elems,
+                  &s->owned_allocs_, nullptr, error)) {
+      return nullptr;
+    }
   }
 
-  // Scratch buffers for chunks up to kPrefillMax = 256 tokens.
+  // Scratch buffers for chunks up to kPrefillMax = 512 tokens.
   const std::size_t q_dim = std::max<std::size_t>(
       cfg.kda_d_inner, static_cast<std::size_t>(cfg.n_head) * cfg.qk_head_dim);
   const std::size_t ffn_dim =
@@ -262,6 +284,18 @@ std::unique_ptr<Session> Session::Create(const Model& model,
       !AllocBuf(&s->d_pos_, kPrefillMax, &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_hidden_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
                 nullptr, error) ||
+      !AllocBuf(&s->d_h_nextn_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
+                nullptr, error) ||
+      !AllocBuf(&s->d_h_shift_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
+                nullptr, error) ||
+      !AllocBuf(&s->d_mtp_eh_, kPrefillMax * 2u * cfg.d_model,
+                &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_mtp_h_tmp_, cfg.d_model, &s->owned_allocs_, nullptr,
+                error) ||
+      !AllocBuf(&s->d_argmax_, kVerifyMax, &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_verify_logits_,
+                static_cast<std::size_t>(kVerifyMax) * cfg.n_vocab,
+                &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_norm_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
                 nullptr, error) ||
       !AllocBuf(&s->d_norm_h_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
@@ -362,9 +396,20 @@ bool Session::Reset(std::string* error) {
       return false;
     }
   }
+  if (d_pending_h_ != nullptr) {
+    if (hipMemsetAsync(d_pending_h_, 0, cfg.d_model * sizeof(float), stream_) !=
+        hipSuccess) {
+      if (error) *error = "ling32air: failed to zero pending_h";
+      return false;
+    }
+  }
   position_ = 0;
   history_.clear();
   last_logits_.clear();
+  verify_tokens_.clear();
+  pass_logits_.clear();
+  mtp_anchor_cached_ = false;
+  mtp_anchor_tok_ = -1;
   return true;
 }
 
@@ -372,6 +417,10 @@ std::int32_t* Session::BeginRestore(std::uint32_t n) {
   history_.assign(n, 0);
   position_ = n;
   last_logits_.assign(model_.config().n_vocab, 0.0f);
+  verify_tokens_.clear();
+  pass_logits_.clear();
+  mtp_anchor_cached_ = false;
+  mtp_anchor_tok_ = -1;
   return history_.data();
 }
 
@@ -408,7 +457,9 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
     const bool is_last = (offset + chunk == tokens.size());
     if (!EvalChunk(tokens.subspan(offset, chunk),
                    position_ + static_cast<std::uint32_t>(offset),
-                   is_last && logits_out != nullptr, logits_out, error)) {
+                   is_last && logits_out != nullptr, logits_out,
+                   /*save_kda_snaps=*/false, /*compute_all_logits=*/false,
+                   error)) {
       return false;
     }
     offset += chunk;
@@ -443,9 +494,451 @@ bool Session::Step(std::int32_t token, std::vector<float>* logits_out,
   return true;
 }
 
+bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
+                          const float* d_h_in, std::uint32_t pos_start,
+                          bool want_argmax, float* d_h_out,
+                          std::int32_t* argmax_out, std::string* error) {
+  if (!model_.has_mtp() || tokens.empty()) return true;
+  const auto& cfg = model_.config();
+  const auto& M = model_.mtp_layer();
+  const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
+  const bool batched = (n > kDecodeMax);
+
+  std::int32_t host_pos[kPrefillMax];
+  for (std::uint32_t i = 0; i < n; ++i) {
+    host_pos[i] = static_cast<std::int32_t>(pos_start + i);
+  }
+  if (hipMemcpyAsync(d_tokens_, tokens.data(), n * sizeof(std::int32_t),
+                     hipMemcpyHostToDevice, stream_) != hipSuccess ||
+      hipMemcpyAsync(d_pos_, host_pos, n * sizeof(std::int32_t),
+                     hipMemcpyHostToDevice, stream_) != hipSuccess) {
+    if (error) *error = "ling32air: failed to copy MTP tokens/positions";
+    return false;
+  }
+
+  // 1. Embed tokens -> d_norm_, fuse RMSNorm(e, enorm) || RMSNorm(h, hnorm) -> d_mtp_eh_
+  if (!CheckKernel(ling32_embed_q8_0(model_.tok_embd().ptr, d_tokens_, n,
+                                     cfg.d_model, d_norm_, stream_),
+                   "mtp_embed", error) ||
+      !CheckKernel(
+          ling32_rms_norm_concat2(
+              d_norm_, static_cast<const float*>(M.nextn_enorm.ptr), d_h_in,
+              static_cast<const float*>(M.nextn_hnorm.ptr), d_mtp_eh_, n,
+              cfg.d_model, cfg.rms_norm_eps, stream_),
+          "mtp_eh_norm", error) ||
+      !LaunchProj(M.nextn_eh_proj, d_mtp_eh_, nullptr, d_hidden_, cfg.d_model,
+                  2u * cfg.d_model, n, d_gemv_scratch_, stream_, "mtp_eh_proj",
+                  error)) {
+    return false;
+  }
+
+  // 2. MTP MLA attention block (blk.42)
+  const float mla_scale =
+      1.0f / std::sqrt(static_cast<float>(cfg.qk_head_dim));
+  const std::uint32_t q_total = cfg.n_head * cfg.qk_head_dim;
+  const std::uint64_t norm_elems = static_cast<std::uint64_t>(n) * cfg.d_model;
+
+  if (!CheckKernel(
+          ling32_rms_norm(d_hidden_, static_cast<const float*>(M.attn_norm.ptr),
+                          d_norm_, n, cfg.d_model, cfg.d_model,
+                          cfg.rms_norm_eps, stream_),
+          "mtp_attn_norm", error)) {
+    return false;
+  }
+  const std::uint16_t* norm_h = nullptr;
+  if (batched) {
+    if (!CheckKernel(
+            ling32_cast_f32_to_f16(d_norm_, d_norm_h_, norm_elems, stream_),
+            "mtp_cast_attn_norm", error)) {
+      return false;
+    }
+    norm_h = d_norm_h_;
+  }
+
+  if (!LaunchProjPair(M.wq, d_q_, q_total, M.wkv_a_mqa, d_kva_, cfg.mla_dk,
+                      d_norm_, norm_h, cfg.d_model, n, d_gemv_scratch_, stream_,
+                      "mtp_q_kva", error) ||
+      !CheckKernel(
+          ling32_mla_kv_prep_store(
+              d_kva_, static_cast<const float*>(M.attn_kv_a_norm.ptr), mtp_kv_,
+              max_context_, d_pos_, nullptr, n, cfg.kv_lora_rank,
+              cfg.qk_rope_head_dim, cfg.rope_freq_base, cfg.rms_norm_eps,
+              stream_),
+          "mtp_kv_prep", error) ||
+      !LaunchGrouped(M.wk_b, d_q_, d_q_abs_, cfg.kv_lora_rank,
+                     cfg.qk_nope_head_dim, cfg.n_head, n, q_total,
+                     cfg.qk_head_dim,
+                     static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk,
+                     cfg.mla_dk, stream_, "mtp_wk_b", error) ||
+      !CheckKernel(
+          ling32_mrope_neox(
+              d_q_, d_pos_, nullptr, n, cfg.n_head, q_total, cfg.qk_head_dim,
+              cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_freq_base,
+              d_q_abs_ + cfg.kv_lora_rank,
+              static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk, cfg.mla_dk,
+              stream_),
+          "mtp_q_mrope", error)) {
+    return false;
+  }
+
+  for (std::uint32_t off = 0; off < n; off += kMlaAttnSlice) {
+    const std::uint32_t sn = std::min(kMlaAttnSlice, n - off);
+    if (!CheckKernel(
+            ling32_mla_attention(
+                d_q_abs_ + static_cast<std::size_t>(off) * cfg.n_head *
+                               cfg.mla_dk,
+                mtp_kv_, max_context_, d_pos_ + off, mla_scale,
+                d_mla_ctx_ + static_cast<std::size_t>(off) * cfg.n_head *
+                                 cfg.kv_lora_rank,
+                sn, cfg.n_head, cfg.mla_dk, cfg.kv_lora_rank, d_mla_work_,
+                mla_work_floats_, stream_),
+            "mtp_mla_attention", error)) {
+      return false;
+    }
+  }
+
+  if (!LaunchGrouped(M.wv_b, d_mla_ctx_, d_attn_out_, cfg.v_head_dim,
+                     cfg.kv_lora_rank, cfg.n_head, n,
+                     static_cast<std::uint64_t>(cfg.n_head) * cfg.kv_lora_rank,
+                     cfg.kv_lora_rank,
+                     static_cast<std::uint64_t>(cfg.n_head) * cfg.v_head_dim,
+                     cfg.v_head_dim, stream_, "mtp_wv_b", error) ||
+      !LaunchProj(M.attn_gate, d_norm_, norm_h, d_beta_, cfg.n_head,
+                  cfg.d_model, n, d_gemv_scratch_, stream_, "mtp_attn_gate",
+                  error) ||
+      !CheckKernel(ling32_head_gate_mul(d_attn_out_, d_beta_, n, cfg.n_head,
+                                        cfg.v_head_dim, stream_),
+                   "mtp_head_gate_mul", error) ||
+      !LaunchProjAdd(M.wo, d_attn_out_, nullptr, d_hidden_, d_hidden_,
+                     cfg.d_model, cfg.n_head * cfg.v_head_dim, n,
+                     d_gemv_scratch_, stream_, "mtp_wo_add", error)) {
+    return false;
+  }
+
+  // 3. MTP MoE + Shared expert block
+  if (!CheckKernel(
+          ling32_rms_norm(d_hidden_, static_cast<const float*>(M.ffn_norm.ptr),
+                          d_norm_, n, cfg.d_model, cfg.d_model,
+                          cfg.rms_norm_eps, stream_),
+          "mtp_ffn_norm", error)) {
+    return false;
+  }
+  norm_h = nullptr;
+  if (batched) {
+    if (!CheckKernel(
+            ling32_cast_f32_to_f16(d_norm_, d_norm_h_, norm_elems, stream_),
+            "mtp_cast_ffn_norm", error)) {
+      return false;
+    }
+    norm_h = d_norm_h_;
+  }
+
+  const std::uint32_t n_slots = n * cfg.n_expert_used;
+  const std::uint32_t max_cols = std::min<std::uint32_t>(n, kDecodeMax);
+  if (!LaunchProj(M.ffn_gate_inp, d_norm_, norm_h, d_router_logits_,
+                  cfg.n_expert, cfg.d_model, n, d_gemv_scratch_, stream_,
+                  "mtp_router", error) ||
+      !CheckKernel(
+          ling32_route_grouped(
+              d_router_logits_, static_cast<const float*>(M.exp_probs_b.ptr),
+              d_expert_ids_, d_expert_w_, n, cfg.n_expert, cfg.n_group,
+              cfg.topk_group, cfg.n_expert_used,
+              cfg.expert_weights_norm ? 1 : 0, cfg.expert_weights_scale,
+              stream_),
+          "mtp_route_grouped", error)) {
+    return false;
+  }
+
+  if (batched) {
+    if (hipMemcpyAsync(h_expert_ids_.data(), d_expert_ids_,
+                       n_slots * sizeof(std::int32_t), hipMemcpyDeviceToHost,
+                       stream_) != hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to copy MTP router ids";
+      return false;
+    }
+    const std::uint32_t n_tiles = ling32_f16_routed_plan(
+        h_expert_ids_.data(), n_slots, cfg.n_expert, h_routed_rows_.data(),
+        h_routed_bounds_.data(), h_routed_tiles_.data());
+    if (hipMemcpyAsync(d_routed_rows_, h_routed_rows_.data(),
+                       n_slots * sizeof(std::int32_t), hipMemcpyHostToDevice,
+                       stream_) != hipSuccess ||
+        hipMemcpyAsync(d_routed_bounds_, h_routed_bounds_.data(),
+                       (cfg.n_expert + 1) * sizeof(std::int32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess ||
+        hipMemcpyAsync(d_routed_tiles_, h_routed_tiles_.data(),
+                       n_tiles * sizeof(std::int32_t), hipMemcpyHostToDevice,
+                       stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to upload MTP routed plan";
+      return false;
+    }
+    if (!CheckKernel(
+            ling32_f16_routed(M.ffn_gate_exps.type, M.ffn_gate_exps.ptr,
+                              M.ffn_up_exps.ptr, M.exp_gate_bytes, d_norm_h_,
+                              cfg.n_expert_used, d_routed_rows_,
+                              d_routed_bounds_, d_routed_tiles_, n_tiles,
+                              d_expert_w_, M.clamp_exp, d_exp_mid_h_,
+                              cfg.d_ff_exp, cfg.d_model, stream_),
+            "mtp_f16_routed_gu", error) ||
+        !CheckKernel(
+            ling32_f16_routed(M.ffn_down_exps.type, M.ffn_down_exps.ptr,
+                              nullptr, M.exp_down_bytes, d_exp_mid_h_, 1,
+                              d_routed_rows_, d_routed_bounds_, d_routed_tiles_,
+                              n_tiles, nullptr, 0.0f, d_exp_out_, cfg.d_model,
+                              cfg.d_ff_exp, stream_),
+            "mtp_f16_routed_down", error) ||
+        !CheckKernel(ling32_sum_slots_add(d_exp_out_, d_hidden_, n,
+                                          cfg.n_expert_used, cfg.d_model,
+                                          stream_),
+                     "mtp_sum_slots_add", error) ||
+        !LaunchProjPair(M.ffn_gate_shexp, d_q_, cfg.d_ff_shexp, M.ffn_up_shexp,
+                        d_ffn_mid_, cfg.d_ff_shexp, d_norm_, norm_h,
+                        cfg.d_model, n, d_gemv_scratch_, stream_,
+                        "mtp_shexp_gu", error) ||
+        !CheckKernel(ling32_swiglu_clamp_f16(d_q_, d_ffn_mid_, nullptr,
+                                             d_ffn_mid_h_, n, cfg.d_ff_shexp,
+                                             M.clamp_shexp, stream_),
+                     "mtp_shexp_act", error) ||
+        !LaunchProjAdd(M.ffn_down_shexp, nullptr, d_ffn_mid_h_, d_hidden_,
+                       d_hidden_, cfg.d_model, cfg.d_ff_shexp, n,
+                       d_gemv_scratch_, stream_, "mtp_shexp_down", error)) {
+      return false;
+    }
+  } else {
+    if (!CheckKernel(
+            ling32_gemv_experts(M.ffn_gate_exps.type, M.ffn_gate_exps.ptr,
+                                M.ffn_up_exps.ptr, M.exp_gate_bytes, d_norm_,
+                                cfg.n_expert_used, d_expert_ids_, d_expert_w_,
+                                M.clamp_exp, d_exp_mid_, cfg.d_ff_exp,
+                                cfg.d_model, n_slots, max_cols, stream_),
+            "mtp_exps_swiglu", error) ||
+        !CheckKernel(
+            ling32_gemv_experts(M.ffn_down_exps.type, M.ffn_down_exps.ptr,
+                                nullptr, M.exp_down_bytes, d_exp_mid_, 1,
+                                d_expert_ids_, nullptr, 0.0f, d_exp_out_,
+                                cfg.d_model, cfg.d_ff_exp, n_slots, max_cols,
+                                stream_),
+            "mtp_exps_down", error) ||
+        !CheckKernel(ling32_sum_slots_add(d_exp_out_, d_hidden_, n,
+                                          cfg.n_expert_used, cfg.d_model,
+                                          stream_),
+                     "mtp_sum_slots_add", error) ||
+        !CheckKernel(
+            ling32_gemv_swiglu(M.ffn_gate_shexp.type, M.ffn_gate_shexp.ptr,
+                               M.ffn_up_shexp.ptr, d_norm_, d_ffn_mid_,
+                               cfg.d_ff_shexp, cfg.d_model, M.clamp_shexp, n,
+                               d_gemv_scratch_, stream_),
+            "mtp_shexp_swiglu", error) ||
+        !LaunchProjAdd(M.ffn_down_shexp, d_ffn_mid_, nullptr, d_hidden_,
+                       d_hidden_, cfg.d_model, cfg.d_ff_shexp, n,
+                       d_gemv_scratch_, stream_, "mtp_shexp_down", error)) {
+      return false;
+    }
+  }
+
+  // 4. Final MTP layer_output_norm + optional LM head + GPU argmax
+  if (d_h_out != nullptr || want_argmax) {
+    float* h_dst = d_h_out ? d_h_out : d_norm_;
+    const float* last_h =
+        d_hidden_ + static_cast<std::size_t>(n - 1) * cfg.d_model;
+    if (!CheckKernel(
+            ling32_rms_norm(
+                last_h, static_cast<const float*>(M.layer_output_norm.ptr),
+                h_dst, 1, cfg.d_model, cfg.d_model, cfg.rms_norm_eps, stream_),
+            "mtp_layer_out_norm", error)) {
+      return false;
+    }
+    if (want_argmax) {
+      if (!LaunchProj(model_.output(), h_dst, nullptr, d_logits_, cfg.n_vocab,
+                      cfg.d_model, 1, d_gemv_scratch_, stream_, "mtp_lm_head",
+                      error) ||
+          !CheckKernel(ling32_argmax(d_logits_, 1, cfg.n_vocab, d_argmax_,
+                                     stream_),
+                       "mtp_argmax", error)) {
+        return false;
+      }
+      std::int32_t id = 0;
+      if (hipMemcpyAsync(&id, d_argmax_, sizeof(std::int32_t),
+                         hipMemcpyDeviceToHost, stream_) != hipSuccess ||
+          hipStreamSynchronize(stream_) != hipSuccess) {
+        if (error) *error = "ling32air: failed to read MTP argmax";
+        return false;
+      }
+      if (argmax_out) *argmax_out = id;
+    }
+  }
+  return true;
+}
+
+bool Session::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
+                       std::vector<std::int32_t>* out_drafts,
+                       std::string* error) {
+  out_drafts->clear();
+  if (!model_.has_mtp() || max_drafts == 0 || position_ == 0) return true;
+  const std::uint32_t room =
+      position_ + 1 < max_context_ ? max_context_ - position_ - 1 : 0;
+  const std::uint32_t count =
+      std::min<std::uint32_t>({max_drafts, room, kVerifyMax - 1});
+  if (count == 0) return true;
+
+  const std::int32_t eos = model_.tokenizer().eos();
+  std::int32_t cur_tok = anchor;
+  const float* cur_h = d_pending_h_;
+
+  for (std::uint32_t step = 0; step < count; ++step) {
+    std::int32_t draft_tok = 0;
+    const std::int32_t one[1] = {cur_tok};
+    if (!RunMtpLayer(std::span<const std::int32_t>(one, 1), cur_h,
+                     position_ + step, /*want_argmax=*/true, d_mtp_h_tmp_,
+                     &draft_tok, error)) {
+      return false;
+    }
+    out_drafts->push_back(draft_tok);
+    if (step == 0) {
+      mtp_anchor_cached_ = true;
+      mtp_anchor_tok_ = anchor;
+    }
+    if (draft_tok == eos) break;
+    cur_tok = draft_tok;
+    cur_h = d_mtp_h_tmp_;
+  }
+  return true;
+}
+
+bool Session::VerifyTokens(std::span<const std::int32_t> tokens,
+                           std::string* error) {
+  if (tokens.empty() || tokens.size() > kVerifyMax) {
+    if (error) *error = "ling32air: VerifyTokens count out of range";
+    return false;
+  }
+  if (position_ + tokens.size() > max_context_) {
+    if (error) *error = "ling32air: context limit exceeded in VerifyTokens";
+    return false;
+  }
+  if (write_hook_ != nullptr) {
+    write_hook_(write_hook_data_, position_,
+                position_ + static_cast<std::uint32_t>(tokens.size()));
+  }
+
+  verify_tokens_.assign(tokens.begin(), tokens.end());
+  if (!EvalChunk(tokens, position_, /*compute_last_logits=*/false, nullptr,
+                 /*save_kda_snaps=*/tokens.size() > 1,
+                 /*compute_all_logits=*/true, error)) {
+    verify_tokens_.clear();
+    return false;
+  }
+  return true;
+}
+
+std::span<const float> Session::PassLogits(std::uint32_t index) const {
+  const std::size_t nv = model_.config().n_vocab;
+  return std::span<const float>(
+      pass_logits_.data() + static_cast<std::size_t>(index) * nv, nv);
+}
+
+bool Session::Keep(std::uint32_t kept, std::string* error) {
+  const auto& cfg = model_.config();
+  const std::uint32_t total = static_cast<std::uint32_t>(verify_tokens_.size());
+  if (kept == 0 || kept > total) {
+    if (error) *error = "ling32air: invalid Keep(kept) count";
+    return false;
+  }
+
+  // 1. Restore KDA recurrent + conv states from snapshot `kept - 1` if needed.
+  if (kept < total) {
+    const std::size_t snap_idx = kept - 1;
+    const std::size_t kda_state_elems =
+        static_cast<std::size_t>(cfg.n_head) * cfg.kda_head_dim *
+        cfg.kda_head_dim;
+    const std::size_t kda_conv_elems =
+        static_cast<std::size_t>(cfg.kda_d_inner) * (cfg.ssm_d_conv - 1);
+    for (std::uint32_t i = 0; i < cfg.n_kda_layers; ++i) {
+      if (hipMemcpyAsync(kda_state_[i],
+                         kda_state_snaps_[i] + snap_idx * kda_state_elems,
+                         kda_state_elems * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
+          hipMemcpyAsync(kda_conv_q_[i],
+                         kda_conv_q_snaps_[i] + snap_idx * kda_conv_elems,
+                         kda_conv_elems * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
+          hipMemcpyAsync(kda_conv_k_[i],
+                         kda_conv_k_snaps_[i] + snap_idx * kda_conv_elems,
+                         kda_conv_elems * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream_) != hipSuccess ||
+          hipMemcpyAsync(kda_conv_v_[i],
+                         kda_conv_v_snaps_[i] + snap_idx * kda_conv_elems,
+                         kda_conv_elems * sizeof(float),
+                         hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+        if (error) *error = "ling32air: failed to restore KDA snapshots";
+        return false;
+      }
+    }
+  }
+
+  // 2. Sync MTP KV cache for accepted tokens and update d_pending_h_.
+  if (model_.has_mtp()) {
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(cfg.d_model) * sizeof(float);
+    const bool anchor_already_exact =
+        mtp_anchor_cached_ && mtp_anchor_tok_ == verify_tokens_[0];
+    if (anchor_already_exact) {
+      // mtp_kv_[position_] was already populated during DraftMtp step 0 using
+      // the exact trunk d_pending_h_. Only refresh accepted drafts [1..kept-1].
+      if (kept > 1) {
+        if (!RunMtpLayer(
+                std::span<const std::int32_t>(verify_tokens_.data() + 1,
+                                             kept - 1),
+                d_h_nextn_, position_ + 1, /*want_argmax=*/false, nullptr,
+                nullptr, error)) {
+          return false;
+        }
+      }
+    } else {
+      if (hipMemcpyAsync(d_h_shift_, d_pending_h_, row_bytes,
+                         hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+        if (error) *error = "ling32air: failed to stage pending_h";
+        return false;
+      }
+      if (kept > 1) {
+        if (hipMemcpyAsync(d_h_shift_ + cfg.d_model, d_h_nextn_,
+                           static_cast<std::size_t>(kept - 1) * row_bytes,
+                           hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+          if (error) *error = "ling32air: failed to stage trunk h_nextn";
+          return false;
+        }
+      }
+      if (!RunMtpLayer(
+              std::span<const std::int32_t>(verify_tokens_.data(), kept),
+              d_h_shift_, position_, /*want_argmax=*/false, nullptr, nullptr,
+              error)) {
+        return false;
+      }
+    }
+    if (hipMemcpyAsync(
+            d_pending_h_,
+            d_h_nextn_ + static_cast<std::size_t>(kept - 1) * cfg.d_model,
+            row_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to update pending_h";
+      return false;
+    }
+  }
+  mtp_anchor_cached_ = false;
+  mtp_anchor_tok_ = -1;
+
+  // 3. Update host frontier logits, history, and position.
+  const auto chosen = PassLogits(kept - 1);
+  last_logits_.assign(chosen.begin(), chosen.end());
+  history_.insert(history_.end(), verify_tokens_.begin(),
+                  verify_tokens_.begin() + kept);
+  position_ += kept;
+  verify_tokens_.clear();
+  return true;
+}
+
 bool Session::EvalChunk(std::span<const std::int32_t> tokens,
                         std::uint32_t pos_start, bool compute_last_logits,
-                        std::vector<float>* logits_out, std::string* error) {
+                        std::vector<float>* logits_out, bool save_kda_snaps,
+                        bool compute_all_logits, std::string* error) {
   const auto& cfg = model_.config();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   const bool batched = (n > kDecodeMax);
@@ -511,16 +1004,33 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         return false;
       }
 
-      if (!CheckKernel(
-              ling32_kda_conv1d_silu_qkv(
-                  d_q_, d_k_, d_v_,
-                  static_cast<const float*>(L.ssm_conv1d_q.ptr),
-                  static_cast<const float*>(L.ssm_conv1d_k.ptr),
-                  static_cast<const float*>(L.ssm_conv1d_v.ptr),
-                  kda_conv_q_[kidx], kda_conv_k_[kidx], kda_conv_v_[kidx],
-                  d_q_conv_, d_k_conv_, d_v_conv_, n, cfg.kda_d_inner, stream_),
-              "kda_conv_qkv", error)) {
-        return false;
+      if (save_kda_snaps) {
+        if (!CheckKernel(
+                ling32_kda_conv1d_silu_qkv_snap(
+                    d_q_, d_k_, d_v_,
+                    static_cast<const float*>(L.ssm_conv1d_q.ptr),
+                    static_cast<const float*>(L.ssm_conv1d_k.ptr),
+                    static_cast<const float*>(L.ssm_conv1d_v.ptr),
+                    kda_conv_q_[kidx], kda_conv_k_[kidx], kda_conv_v_[kidx],
+                    kda_conv_q_snaps_[kidx], kda_conv_k_snaps_[kidx],
+                    kda_conv_v_snaps_[kidx], d_q_conv_, d_k_conv_, d_v_conv_, n,
+                    cfg.kda_d_inner, stream_),
+                "kda_conv_qkv_snap", error)) {
+          return false;
+        }
+      } else {
+        if (!CheckKernel(
+                ling32_kda_conv1d_silu_qkv(
+                    d_q_, d_k_, d_v_,
+                    static_cast<const float*>(L.ssm_conv1d_q.ptr),
+                    static_cast<const float*>(L.ssm_conv1d_k.ptr),
+                    static_cast<const float*>(L.ssm_conv1d_v.ptr),
+                    kda_conv_q_[kidx], kda_conv_k_[kidx], kda_conv_v_[kidx],
+                    d_q_conv_, d_k_conv_, d_v_conv_, n, cfg.kda_d_inner,
+                    stream_),
+                "kda_conv_qkv", error)) {
+          return false;
+        }
       }
 
       if (!LaunchProjPair(L.ssm_f_a, d_f_a_, cfg.kda_d_inner, L.ssm_g_a, d_g_a_,
@@ -532,16 +1042,30 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         return false;
       }
 
-      if (!CheckKernel(
-              ling32_kda_recurrence(
-                  d_q_conv_, d_k_conv_, d_v_conv_, d_f_a_,
-                  static_cast<const float*>(L.ssm_dt_b.ptr),
-                  static_cast<const float*>(L.ssm_a.ptr), d_beta_, d_g_a_,
-                  static_cast<const float*>(L.ssm_norm.ptr), kda_state_[kidx],
-                  d_attn_out_, n, cfg.n_head, cfg.kda_gate_lower_bound,
-                  cfg.rms_norm_eps, stream_),
-              "kda_recurrence", error)) {
-        return false;
+      if (save_kda_snaps) {
+        if (!CheckKernel(
+                ling32_kda_recurrence_snap(
+                    d_q_conv_, d_k_conv_, d_v_conv_, d_f_a_,
+                    static_cast<const float*>(L.ssm_dt_b.ptr),
+                    static_cast<const float*>(L.ssm_a.ptr), d_beta_, d_g_a_,
+                    static_cast<const float*>(L.ssm_norm.ptr), kda_state_[kidx],
+                    kda_state_snaps_[kidx], d_attn_out_, n, cfg.n_head,
+                    cfg.kda_gate_lower_bound, cfg.rms_norm_eps, stream_),
+                "kda_recurrence_snap", error)) {
+          return false;
+        }
+      } else {
+        if (!CheckKernel(
+                ling32_kda_recurrence(
+                    d_q_conv_, d_k_conv_, d_v_conv_, d_f_a_,
+                    static_cast<const float*>(L.ssm_dt_b.ptr),
+                    static_cast<const float*>(L.ssm_a.ptr), d_beta_, d_g_a_,
+                    static_cast<const float*>(L.ssm_norm.ptr), kda_state_[kidx],
+                    d_attn_out_, n, cfg.n_head, cfg.kda_gate_lower_bound,
+                    cfg.rms_norm_eps, stream_),
+                "kda_recurrence", error)) {
+          return false;
+        }
       }
 
       if (!LaunchProjAdd(L.wo, d_attn_out_, nullptr, d_hidden_, d_hidden_,
@@ -708,7 +1232,6 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       }
 
       if (batched) {
-        // Bucket slots per expert on host and execute active experts on WMMA.
         if (hipMemcpyAsync(h_expert_ids_.data(), d_expert_ids_,
                            n_slots * sizeof(std::int32_t),
                            hipMemcpyDeviceToHost, stream_) != hipSuccess ||
@@ -784,7 +1307,6 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           return false;
         }
 
-        // Batched shared expert
         if (!LaunchProjPair(L.ffn_gate_shexp, d_q_, cfg.d_ff_shexp,
                             L.ffn_up_shexp, d_ffn_mid_, cfg.d_ff_shexp, d_norm_,
                             norm_h, cfg.d_model, n, d_gemv_scratch_, stream_,
@@ -800,7 +1322,6 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           return false;
         }
       } else {
-        // Exact FP32 decode MoE path (n <= 16)
         if (L.ffn_gate_exps.type == L.ffn_up_exps.type) {
           if (!CheckKernel(
                   ling32_gemv_experts(
@@ -884,16 +1405,59 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     }
   }
 
-  if (compute_last_logits) {
-    const float* last_h =
-        d_hidden_ + static_cast<std::size_t>(n - 1) * cfg.d_model;
+  // Compute post-output_norm hidden states for all tokens in chunk (used for
+  // LM head AND MTP h_nextn).
+  const bool need_all_h = model_.has_mtp() || compute_all_logits;
+  if (need_all_h) {
     if (!CheckKernel(
-            ling32_rms_norm(last_h,
+            ling32_rms_norm(d_hidden_,
                             static_cast<const float*>(model_.output_norm().ptr),
-                            d_norm_, 1, cfg.d_model, cfg.d_model,
+                            d_h_nextn_, n, cfg.d_model, cfg.d_model,
                             cfg.rms_norm_eps, stream_),
-            "output_norm", error) ||
-        !LaunchProj(model_.output(), d_norm_, nullptr, d_logits_, cfg.n_vocab,
+            "output_norm_all", error)) {
+      return false;
+    }
+  }
+
+  if (compute_all_logits) {
+    if (!LaunchProj(model_.output(), d_h_nextn_, nullptr, d_verify_logits_,
+                    cfg.n_vocab, cfg.d_model, n, d_gemv_scratch_, stream_,
+                    "verify_lm_head", error)) {
+      return false;
+    }
+    const std::size_t tot = static_cast<std::size_t>(n) * cfg.n_vocab;
+    pass_logits_.resize(tot);
+    if (hipMemcpyAsync(pass_logits_.data(), d_verify_logits_,
+                       tot * sizeof(float), hipMemcpyDeviceToHost, stream_) !=
+            hipSuccess ||
+        hipStreamSynchronize(stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to copy verify logits";
+      return false;
+    }
+    return true;
+  }
+
+  // Normal Evaluate path: compute last token logits first (before MTP reuses
+  // d_hidden_), then advance MTP KV cache and d_pending_h_.
+  if (compute_last_logits) {
+    const float* last_norm = nullptr;
+    if (need_all_h) {
+      last_norm = d_h_nextn_ + static_cast<std::size_t>(n - 1) * cfg.d_model;
+    } else {
+      const float* last_h =
+          d_hidden_ + static_cast<std::size_t>(n - 1) * cfg.d_model;
+      if (!CheckKernel(
+              ling32_rms_norm(
+                  last_h, static_cast<const float*>(model_.output_norm().ptr),
+                  d_norm_, 1, cfg.d_model, cfg.d_model, cfg.rms_norm_eps,
+                  stream_),
+              "output_norm", error)) {
+        return false;
+      }
+      last_norm = d_norm_;
+    }
+
+    if (!LaunchProj(model_.output(), last_norm, nullptr, d_logits_, cfg.n_vocab,
                     cfg.d_model, 1, d_gemv_scratch_, stream_, "lm_head",
                     error)) {
       return false;
@@ -902,9 +1466,45 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     logits_out->resize(cfg.n_vocab);
     if (hipMemcpyAsync(logits_out->data(), d_logits_,
                        cfg.n_vocab * sizeof(float), hipMemcpyDeviceToHost,
-                       stream_) != hipSuccess ||
-        hipStreamSynchronize(stream_) != hipSuccess) {
+                       stream_) != hipSuccess) {
       if (error) *error = "ling32air: failed to copy logits to host";
+      return false;
+    }
+  }
+
+  // Advance MTP KV cache for this committed chunk and update d_pending_h_.
+  if (model_.has_mtp()) {
+    const std::size_t row_bytes =
+        static_cast<std::size_t>(cfg.d_model) * sizeof(float);
+    if (hipMemcpyAsync(d_h_shift_, d_pending_h_, row_bytes,
+                       hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to stage pending_h";
+      return false;
+    }
+    if (n > 1) {
+      if (hipMemcpyAsync(d_h_shift_ + cfg.d_model, d_h_nextn_,
+                         static_cast<std::size_t>(n - 1) * row_bytes,
+                         hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+        if (error) *error = "ling32air: failed to stage h_nextn";
+        return false;
+      }
+    }
+    if (!RunMtpLayer(tokens, d_h_shift_, pos_start, /*want_argmax=*/false,
+                     nullptr, nullptr, error)) {
+      return false;
+    }
+    if (hipMemcpyAsync(
+            d_pending_h_,
+            d_h_nextn_ + static_cast<std::size_t>(n - 1) * cfg.d_model,
+            row_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to save pending_h";
+      return false;
+    }
+  }
+
+  if (compute_last_logits) {
+    if (hipStreamSynchronize(stream_) != hipSuccess) {
+      if (error) *error = "ling32air: stream sync failed";
       return false;
     }
   }

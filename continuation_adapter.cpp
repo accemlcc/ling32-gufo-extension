@@ -188,6 +188,13 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
          .row_bytes = mla_row_bytes,
          .rows_per_chunk = kMlaChunkRows});
   }
+  if (model_->has_mtp()) {
+    add(ContinuationPart::kMtpRows, 0,
+        {.id = {},
+         .kind = cache::ComponentKind::kAppendRows,
+         .row_bytes = mla_row_bytes,
+         .rows_per_chunk = kMlaChunkRows});
+  }
 
   const std::size_t kda_rec_bytes =
       static_cast<std::size_t>(cfg.n_head) * cfg.kda_head_dim *
@@ -195,9 +202,13 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   const std::size_t kda_conv_bytes =
       static_cast<std::size_t>(cfg.kda_d_inner) * (cfg.ssm_d_conv - 1) *
       sizeof(float);
+  const std::size_t pending_h_bytes =
+      model_->has_mtp() ? static_cast<std::size_t>(cfg.d_model) * sizeof(float)
+                        : 0;
   const std::size_t total_kda_bytes =
       static_cast<std::size_t>(cfg.n_kda_layers) *
-      (kda_rec_bytes + 3 * kda_conv_bytes);
+          (kda_rec_bytes + 3 * kda_conv_bytes) +
+      pending_h_bytes;
 
   add(ContinuationPart::kKdaState, 0,
       {.id = {},
@@ -219,7 +230,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
     }
   };
-  put(1);  // Component layout version 1
+  put(2);  // Component layout version 2 (with MTP KV + pending_h)
   put(context);
 }
 
@@ -342,6 +353,10 @@ std::vector<ContinuationAdapter::Piece> ContinuationAdapter::PrivateRegion(
         add(state.session->KdaConvK(k), conv_bytes, false);
         add(state.session->KdaConvV(k), conv_bytes, false);
       }
+      if (model_->has_mtp()) {
+        add(state.session->PendingH(),
+            static_cast<std::size_t>(cfg.d_model) * sizeof(float), false);
+      }
       break;
     }
     case ContinuationPart::kLogits: {
@@ -445,8 +460,11 @@ cache::Completion ContinuationAdapter::CopyRowsOut(const cache::Slot& slot,
     source = c.part == ContinuationPart::kTokens
                  ? reinterpret_cast<const std::byte*>(
                        state.session->History().data())
-                 : static_cast<const std::byte*>(
-                       state.session->MlaKvRows(c.mla_index));
+                 : (c.part == ContinuationPart::kMtpRows
+                        ? static_cast<const std::byte*>(
+                              state.session->MtpKvRows())
+                        : static_cast<const std::byte*>(
+                              state.session->MlaKvRows(c.mla_index)));
     source += first * row;
   }
   return Transfer(state, false, stream,
@@ -467,13 +485,17 @@ std::span<const std::byte> ContinuationAdapter::BorrowRowsView(
     Rows end) const {
   const auto& state = As(slot);
   const auto& c = Component(id);
-  if (c.part != ContinuationPart::kMlaRows) return {};
+  if (c.part != ContinuationPart::kMlaRows &&
+      c.part != ContinuationPart::kMtpRows)
+    return {};
   if (!state.IsValid() || first >= end || end > state.Tokens()) {
     throw std::invalid_argument("invalid Ling-3.2-air borrowed range");
   }
   const auto row = c.descriptor.row_bytes;
-  return {static_cast<const std::byte*>(state.session->MlaKvRows(c.mla_index)) +
-              first * row,
+  const void* base = c.part == ContinuationPart::kMtpRows
+                         ? state.session->MtpKvRows()
+                         : state.session->MlaKvRows(c.mla_index);
+  return {static_cast<const std::byte*>(base) + first * row,
           (end - first) * row};
 }
 
@@ -494,11 +516,14 @@ cache::Completion ContinuationAdapter::CopyRowsIn(
     }
     std::byte* destination = nullptr;
     if (!bytes.empty()) {
-      destination = (c.part == ContinuationPart::kTokens
-                         ? reinterpret_cast<std::byte*>(state.restore_tokens)
-                         : static_cast<std::byte*>(
-                               state.session->MlaKvRows(c.mla_index))) +
-                    first * row;
+      destination =
+          (c.part == ContinuationPart::kTokens
+               ? reinterpret_cast<std::byte*>(state.restore_tokens)
+               : (c.part == ContinuationPart::kMtpRows
+                      ? static_cast<std::byte*>(state.session->MtpKvRows())
+                      : static_cast<std::byte*>(
+                            state.session->MlaKvRows(c.mla_index)))) +
+          first * row;
     }
     {
       const std::lock_guard lock(state.jobs_mutex);

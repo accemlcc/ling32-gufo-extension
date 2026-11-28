@@ -179,6 +179,8 @@ class Model {
 
 class Session {
  public:
+  static constexpr std::uint32_t kVerifyMax = 8;
+
   ~Session();
   Session(const Session&) = delete;
   Session& operator=(const Session&) = delete;
@@ -190,7 +192,7 @@ class Session {
   bool Reset(std::string* error);
 
   /// Evaluate `tokens` sequentially starting at position `position_`, updating
-  /// MLA KV caches and KDA recurrent/conv states in place.
+  /// MLA KV caches, KDA recurrent/conv states, and MTP KV cache in place.
   /// If `logits_out` is non-null, writes the last token's `n_vocab` logits.
   bool Evaluate(std::span<const std::int32_t> tokens,
                 std::vector<float>* logits_out, std::string* error);
@@ -205,6 +207,23 @@ class Session {
 
   /// Single-token decode step updating `LastLogits()`.
   bool Step(std::int32_t token, std::string* error);
+
+  /// Chain up to `max_drafts` speculative tokens from native MTP (`blk.42`)
+  /// starting with `anchor` at `position_`. Leaves committed state untouched.
+  bool DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
+                std::vector<std::int32_t>* out_drafts, std::string* error);
+
+  /// Run a multi-token verify pass (1..kVerifyMax tokens) with KDA snapshots
+  /// and compute all `n` target logit rows (`PassLogits(0..n-1)`). Call
+  /// `Keep(kept)` afterward to commit the accepted prefix.
+  bool VerifyTokens(std::span<const std::int32_t> tokens, std::string* error);
+
+  /// Target logits after token `index` of the pending `VerifyTokens` pass.
+  [[nodiscard]] std::span<const float> PassLogits(std::uint32_t index) const;
+
+  /// Commit the first `kept` tokens (1..n) of the pending `VerifyTokens` pass,
+  /// restoring KDA snapshots if `kept < n` and syncing MTP KV state.
+  bool Keep(std::uint32_t kept, std::string* error);
 
   /// Hook invoked before overwriting KV rows `[first, end)`.
   using WriteHook = void (*)(void*, std::uint32_t first, std::uint32_t end);
@@ -236,6 +255,8 @@ class Session {
   [[nodiscard]] void* MlaKvRows(std::uint32_t mla_index) const {
     return mla_kv_.at(mla_index);
   }
+  [[nodiscard]] void* MtpKvRows() const noexcept { return mtp_kv_; }
+  [[nodiscard]] void* PendingH() const noexcept { return d_pending_h_; }
   [[nodiscard]] void* KdaState(std::uint32_t kda_index) const {
     return kda_state_.at(kda_index);
   }
@@ -255,7 +276,13 @@ class Session {
 
   bool EvalChunk(std::span<const std::int32_t> tokens, std::uint32_t pos_start,
                  bool compute_last_logits, std::vector<float>* logits_out,
+                 bool save_kda_snaps, bool compute_all_logits,
                  std::string* error);
+
+  bool RunMtpLayer(std::span<const std::int32_t> tokens, const float* d_h_in,
+                   std::uint32_t pos_start, bool want_argmax,
+                   float* d_h_out, std::int32_t* argmax_out,
+                   std::string* error);
 
   const Model& model_;
   std::uint32_t max_context_ = 0;
@@ -267,15 +294,38 @@ class Session {
   std::vector<std::int32_t> history_;
   std::vector<float> last_logits_;
 
+  // Pending verify pass state
+  std::vector<std::int32_t> verify_tokens_;
+  std::vector<float> pass_logits_;  // [verify_n * n_vocab]
+  bool mtp_anchor_cached_ = false;
+  std::int32_t mtp_anchor_tok_ = -1;
+
   // Persistent session state on device
   // 7 MLA layers: [max_context][576] binary16
   std::vector<std::uint16_t*> mla_kv_;
+  // 1 MTP layer (blk.42): [max_context][576] binary16
+  std::uint16_t* mtp_kv_ = nullptr;
+  float* d_pending_h_ = nullptr;  // [2560] post-output_norm h at position_-1
   // 35 KDA layers: recurrent state [32][128][128] FP32
   std::vector<float*> kda_state_;
   // 35 KDA layers: Q, K, V conv states [4096][3] FP32 each
   std::vector<float*> kda_conv_q_;
   std::vector<float*> kda_conv_k_;
   std::vector<float*> kda_conv_v_;
+
+  // KDA verify snapshots (kVerifyMax - 1 per KDA layer, allocated if MTP/verify)
+  std::vector<float*> kda_state_snaps_;
+  std::vector<float*> kda_conv_q_snaps_;
+  std::vector<float*> kda_conv_k_snaps_;
+  std::vector<float*> kda_conv_v_snaps_;
+
+  // MTP & Verify scratch buffers
+  float* d_h_nextn_ = nullptr;      // [kPrefillMax][2560]
+  float* d_h_shift_ = nullptr;      // [kPrefillMax][2560]
+  float* d_mtp_eh_ = nullptr;       // [kPrefillMax][5120]
+  float* d_mtp_h_tmp_ = nullptr;    // [2560]
+  std::int32_t* d_argmax_ = nullptr;  // [kVerifyMax]
+  float* d_verify_logits_ = nullptr;  // [kVerifyMax][n_vocab]
 
   // Reusable per-chunk scratch (sized for kPrefillMax = 256 tokens)
   std::int32_t* d_tokens_ = nullptr;

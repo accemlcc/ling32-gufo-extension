@@ -88,6 +88,59 @@ __global__ void RmsNormKernel(const float* x, const float* weight, float* out,
   RmsNormRow(xr, weight, yr, dim, eps, scratch);
 }
 
+__global__ void RmsNormConcat2Kernel(const float* e, const float* enorm,
+                                     const float* h, const float* hnorm,
+                                     float* out, uint32_t dim, float eps) {
+  __shared__ float scratch[32];
+  const uint32_t r = blockIdx.x;
+  float* dst = out + (uint64_t)r * (2u * dim);
+  RmsNormRow(e + (uint64_t)r * dim, enorm, dst, dim, eps, scratch);
+  RmsNormRow(h + (uint64_t)r * dim, hnorm, dst + dim, dim, eps, scratch);
+}
+
+__global__ void ArgmaxKernel(const float* __restrict__ logits, uint32_t dim,
+                             int32_t* __restrict__ out_ids) {
+  __shared__ float s_val[8];
+  __shared__ int32_t s_idx[8];
+  const uint32_t r = blockIdx.x;
+  const float* row = logits + (uint64_t)r * dim;
+  float best_v = -INFINITY;
+  int32_t best_i = 0;
+  for (uint32_t i = threadIdx.x; i < dim; i += blockDim.x) {
+    const float v = row[i];
+    if (v > best_v || (v == best_v && (int32_t)i < best_i)) {
+      best_v = v;
+      best_i = (int32_t)i;
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor(best_v, off);
+    const int32_t oi = __shfl_xor(best_i, off);
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t warp = threadIdx.x >> 5u;
+  if (lane == 0) {
+    s_val[warp] = best_v;
+    s_idx[warp] = best_i;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float bv = s_val[0];
+    int32_t bi = s_idx[0];
+    for (uint32_t w = 1; w < 8; ++w) {
+      if (s_val[w] > bv || (s_val[w] == bv && s_idx[w] < bi)) {
+        bv = s_val[w];
+        bi = s_idx[w];
+      }
+    }
+    out_ids[r] = bi;
+  }
+}
+
 // --------------------------------------------------------------- elementwise
 
 __global__ void AddKernel(const float* a, const float* b, float* out,
@@ -769,6 +822,23 @@ extern "C" int ling32_rms_norm(const float* x, const float* weight, float* out,
                                float eps, hipStream_t stream) {
   if (rows == 0) return 0;
   RmsNormKernel<<<rows, kBlock, 0, stream>>>(x, weight, out, dim, stride, eps);
+  return Status();
+}
+
+extern "C" int ling32_rms_norm_concat2(const float* e, const float* enorm,
+                                       const float* h, const float* hnorm,
+                                       float* out, uint32_t rows, uint32_t dim,
+                                       float eps, hipStream_t stream) {
+  if (rows == 0) return 0;
+  RmsNormConcat2Kernel<<<rows, kBlock, 0, stream>>>(e, enorm, h, hnorm, out,
+                                                    dim, eps);
+  return Status();
+}
+
+extern "C" int ling32_argmax(const float* logits, uint32_t rows, uint32_t dim,
+                             int32_t* out_ids, hipStream_t stream) {
+  if (rows == 0 || dim == 0) return 0;
+  ArgmaxKernel<<<rows, kBlock, 0, stream>>>(logits, dim, out_ids);
   return Status();
 }
 

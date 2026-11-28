@@ -11,7 +11,8 @@ Code this extension copies or adapts from elsewhere, and where it came from.
 | `prompt_lookup.hpp` | Adapted from `franzmoca/hy4-gufo-extension` / `ds41-gufo-extension` (`prompt_lookup.hpp`) | Agreement-gated prompt lookup for lossless speculative copy proposals |
 | `image_resize.{hpp,cpp}`, `image_cache.{hpp,cpp}`, `vision_prompt.{hpp,cpp}`, `kernels/rocm/ling32_vision.hip.cpp` | Adapted from `franzmoca/hy4-gufo-extension` (`image_resize`, `image_cache`, `vision_prompt`, `hy4_vision.hip.cpp` WMMA `FusedAttention` originally from `gemma4-gufo-extension`) | Extended with fused QKV unpack + 2D Vision RoPE (`GGML_ROPE_TYPE_VISION`), `gelu_pytorch_tanh`, and Ling-3.2-air `ling3vl` (`qwen3_moe_vit`) spatial merger |
 
-Reference implementations (not copied):
+Reference implementations & inspiration (not copied):
 
 - Mainline `llama.cpp` (`src/models/bailingmoe3.cpp`, `src/models/delta-net-base.cpp`, `tools/mtmd/models/ling3vl.cpp`): correctness oracle on the same GGUF and `mmproj`.
 - `inclusionAI/Ling-3.2-air` (`config.json`, `preprocessor_config.json`, `tokenizer.chat_template`): model hyperparameters, vision preprocessing, and framing specification.
+- [`mikealanni/gufo`](https://github.com/mikealanni/gufo) (`fork-enhancements`): GPU prefill benchmark reference and design inspiration for 4096-token prefill tiling, non-absorbed Flash-MLA, and wave-per-row KDA prefill.

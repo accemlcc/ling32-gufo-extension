@@ -93,3 +93,9 @@ cmake --preset gpu-test -B build/ling32 \
 cmake --build build/ling32 --target ling32air_tests ling32air_probes -j
 ctest --test-dir build/ling32 -R '^ling32air\.' --output-on-failure
 ```
+
+## Acknowledgments
+
+- **[Francesco (`@franzmoca`)](https://github.com/franzmoca)** and [`franzmoca/hy4-gufo-extension`](https://github.com/franzmoca/hy4-gufo-extension) for the exemplary standalone Gufo extension architecture, serving/vision/cache structure, and `gfx1151` GEMV/WMMA kernel foundation (see [UPSTREAM.md](UPSTREAM.md)).
+- **[`@mikealanni`](https://github.com/mikealanni)** and [`mikealanni/gufo`](https://github.com/mikealanni/gufo) (`fork-enhancements`) for the GPU prefill benchmark reference and architectural inspiration around 4096-token tiling, non-absorbed Flash-MLA, and wave-per-row KDA prefill that helped push our prefill from ~838 to >1,920 tok/s.
+- **[`gufo-org/gufo`](https://github.com/gufo-org/gufo)** for the Gufo inference runtime, extension SDK, and `gfx1151` DPP/`permlanex16` patterns.

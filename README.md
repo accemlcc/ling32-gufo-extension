@@ -61,6 +61,8 @@ In `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, the 350 trunk dense projections (`attn_
 | **`q5q6`** *(balanced)* | **`41.7`** / **`40.7 tok/s`** *(+15%)* | `1,844 tok/s` | **`62.7`** / **`49.3 tok/s`** | **`0.0349`** (`93.6%` Top-1) |
 | **`q4q6`** *(max plain speed)* | **`44.7`** / **`43.5 tok/s`** *(+23%)* | **`1,945 tok/s`** | `61.7` / `45.1 tok/s` | **`0.0657`** (`91.4%` Top-1) |
 
+> **Long-context reasoning caveat:** In 12K–22K multi-turn agentic A/B tests without penalties, unmodified `Q4_K_M` completed 6/6 runs cleanly while `q6q6` hit the 3,000-token reasoning cap in 3/6 runs (and only gained ~2–3 tok/s with MTP at 12K+ context). For long-context agentic thinking, **stay on unmodified `Q4_K_M`**; reserve `ling32-fastattn-requant` for short/medium-context or non-thinking throughput (see its README for full A/B numbers).
+
 ## Build & Serve
 
 From a Gufo checkout at the revision pinned in `flake.nix` (inside `nix develop`):

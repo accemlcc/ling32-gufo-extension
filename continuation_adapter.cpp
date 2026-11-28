@@ -27,8 +27,9 @@ constexpr Rows kTokenChunkRows = 2048;
 constexpr Rows kMlaChunkRows = 256;
 
 struct Metadata {
-  std::uint32_t version{1};
+  std::uint32_t version{2};
   std::uint32_t position{0};
+  std::int32_t rope_offset{0};
 };
 static_assert(std::is_trivially_copyable_v<Metadata>);
 
@@ -230,7 +231,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
     }
   };
-  put(2);  // Component layout version 2 (with MTP KV + pending_h)
+  put(3);  // Component layout version 3 (with MTP + M-RoPE rope_offset)
   put(context);
 }
 
@@ -569,7 +570,8 @@ cache::Completion ContinuationAdapter::CapturePrivatePiece(
       offset > total || bytes.size() > total - offset) {
     throw std::invalid_argument("invalid Ling-3.2-air private piece");
   }
-  Metadata metadata{.position = static_cast<std::uint32_t>(state.Tokens())};
+  Metadata metadata{.position = static_cast<std::uint32_t>(state.Tokens()),
+                    .rope_offset = state.session->rope_offset()};
   auto pieces = PrivateRegion(state, c);
   if (c.part == ContinuationPart::kMetadata) {
     pieces = {{&metadata, 0, total, true}};
@@ -674,6 +676,7 @@ bool ContinuationAdapter::Validate(
       state.metadata.position != n) {
     return refuse();
   }
+  state.session->SetRopeOffset(state.metadata.rope_offset);
   state.restoring = false;
   state.coverage.clear();
   state.expected.clear();

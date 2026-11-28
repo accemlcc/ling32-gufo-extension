@@ -78,7 +78,21 @@
       ],
       "role": "test"
     },
+    "ling32air_vision_prompt_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
     "ling32air_kernels_test": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
+    "ling32air_vision_kernels_test": {
       "requires": [
         "testing",
         "hip"

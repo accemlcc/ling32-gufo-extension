@@ -34,11 +34,13 @@ gufo_extension_target(
   SOURCES
     runtime/ling32_forward.cpp
     runtime/ling32_model.cpp
+    runtime/ling32_vision.cpp
   LINK_LIBRARIES
     gufo_ling32air
     gufo_ext_runtime
     gufo_ext_core
     gufo_ext_hip
+    roc::hipblas
     Threads::Threads
 )
 
@@ -49,6 +51,7 @@ if(TARGET gufo_ling32air_hip)
       kernels/rocm/ling32_gemv.hip.cpp
       kernels/rocm/ling32_kda.hip.cpp
       kernels/rocm/ling32_kernels.hip.cpp
+      kernels/rocm/ling32_vision.hip.cpp
   )
   target_compile_options(gufo_ling32air_hip PRIVATE
     -O3 $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
@@ -56,13 +59,16 @@ if(TARGET gufo_ling32air_hip)
     "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
 endif()
 
-# Serving runner, component cache continuation, and provider registration.
+# Serving runner, component cache continuation, vision prompt, and provider.
 gufo_extension_target(
   NAME gufo_ling32air_text
   SOURCES
     continuation_adapter.cpp
+    image_cache.cpp
+    image_resize.cpp
     provider.cpp
     runner.cpp
+    vision_prompt.cpp
   LINK_LIBRARIES
     gufo_ling32air_hip
     gufo_ling32air
@@ -126,7 +132,11 @@ endfunction()
 
 _ling32air_test(chat_template "cpu;tokenization;tools"
   LINK_LIBRARIES gufo_ling32air gufo_ext_core)
+_ling32air_test(vision_prompt "cpu;vision"
+  LINK_LIBRARIES gufo_ling32air_text gufo_ling32air_hip gufo_ling32air gufo_ext_hip)
 _ling32air_test(kernels "hip;gpu;gfx1151"
+  LINK_LIBRARIES gufo_ling32air_hip gufo_ext_hip)
+_ling32air_test(vision_kernels "hip;gpu;gfx1151;vision"
   LINK_LIBRARIES gufo_ling32air_hip gufo_ext_hip)
 
 install(FILES

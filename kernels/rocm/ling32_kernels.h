@@ -216,13 +216,13 @@ int ling32_mrope_neox(float* x, const int32_t* pos, const int32_t* pos_hw,
                       uint64_t dst_head, hipStream_t stream);
 
 /* MLA KV prep: RMSNorm(kva[0:kv_lora], kv_norm, eps), NEOX M-RoPE on
- * kva[kv_lora:kv_lora+n_rot], and store rounded binary16 row into cache
- * at row pos[t] % ring. */
+ * kva[kv_lora:kv_lora+n_rot] using rope_t (or kv_pos if NULL) and pos_hw,
+ * and store rounded binary16 row into cache at row kv_pos[t] % ring. */
 int ling32_mla_kv_prep_store(float* kva, const float* kv_norm, uint16_t* cache,
-                             uint32_t ring, const int32_t* pos,
-                             const int32_t* pos_hw, uint32_t n,
-                             uint32_t kv_lora, uint32_t n_rot, float base,
-                             float eps, hipStream_t stream);
+                             uint32_t ring, const int32_t* kv_pos,
+                             const int32_t* rope_t, const int32_t* pos_hw,
+                             uint32_t n, uint32_t kv_lora, uint32_t n_rot,
+                             float base, float eps, hipStream_t stream);
 
 /* Split-K FP32 MLA attention over binary16 latent cache (no sinks, causal):
  * q [n][heads][576], cache [ring][576], out [n][heads][512].

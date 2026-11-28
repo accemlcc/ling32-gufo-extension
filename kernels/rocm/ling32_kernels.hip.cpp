@@ -513,19 +513,21 @@ __global__ void MropeNeoxKernel(float* x, const int32_t* pos,
 
 __global__ void __launch_bounds__(kBlock)
     MlaKvPrepStoreKernel(float* kva, const float* kv_norm, uint16_t* cache,
-                         uint32_t ring, const int32_t* pos,
-                         const int32_t* pos_hw, uint32_t kv_lora,
-                         uint32_t n_rot, float base, float eps) {
+                         uint32_t ring, const int32_t* kv_pos,
+                         const int32_t* rope_t, const int32_t* pos_hw,
+                         uint32_t kv_lora, uint32_t n_rot, float base,
+                         float eps) {
   __shared__ float scratch[32];
   const uint32_t t = blockIdx.x;
   const uint32_t dk = kv_lora + n_rot;
   float* row = kva + (uint64_t)t * dk;
   RmsNormRow(row, kv_norm, row, kv_lora, eps, scratch);
+  const int32_t* t_pos = rope_t != nullptr ? rope_t : kv_pos;
   for (uint32_t i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
-    MropeNeoxPair(row + kv_lora, nullptr, pos, pos_hw, t, i, n_rot, base);
+    MropeNeoxPair(row + kv_lora, nullptr, t_pos, pos_hw, t, i, n_rot, base);
   }
   __syncthreads();
-  const uint32_t slot = (uint32_t)pos[t] % ring;
+  const uint32_t slot = (uint32_t)kv_pos[t] % ring;
   _Float16* dst = reinterpret_cast<_Float16*>(cache) + (uint64_t)slot * dk;
   for (uint32_t i = threadIdx.x; i < dk; i += blockDim.x) {
     dst[i] = static_cast<_Float16>(row[i]);
@@ -1000,14 +1002,16 @@ extern "C" int ling32_mrope_neox(float* x, const int32_t* pos,
 
 extern "C" int ling32_mla_kv_prep_store(float* kva, const float* kv_norm,
                                         uint16_t* cache, uint32_t ring,
-                                        const int32_t* pos,
+                                        const int32_t* kv_pos,
+                                        const int32_t* rope_t,
                                         const int32_t* pos_hw, uint32_t n,
                                         uint32_t kv_lora, uint32_t n_rot,
                                         float base, float eps,
                                         hipStream_t stream) {
   if (n == 0) return 0;
   MlaKvPrepStoreKernel<<<n, kBlock, 0, stream>>>(
-      kva, kv_norm, cache, ring, pos, pos_hw, kv_lora, n_rot, base, eps);
+      kva, kv_norm, cache, ring, kv_pos, rope_t, pos_hw, kv_lora, n_rot, base,
+      eps);
   return Status();
 }
 

@@ -282,6 +282,10 @@ std::unique_ptr<Session> Session::Create(const Model& model,
   if (!AllocBuf(&s->d_tokens_, kPrefillMax, &s->owned_allocs_, nullptr,
                 error) ||
       !AllocBuf(&s->d_pos_, kPrefillMax, &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_rope_t_, kPrefillMax, &s->owned_allocs_, nullptr,
+                error) ||
+      !AllocBuf(&s->d_rope_hw_, 2u * kPrefillMax, &s->owned_allocs_, nullptr,
+                error) ||
       !AllocBuf(&s->d_hidden_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
                 nullptr, error) ||
       !AllocBuf(&s->d_h_nextn_, kPrefillMax * cfg.d_model, &s->owned_allocs_,
@@ -404,6 +408,7 @@ bool Session::Reset(std::string* error) {
     }
   }
   position_ = 0;
+  rope_offset_ = 0;
   history_.clear();
   last_logits_.clear();
   verify_tokens_.clear();
@@ -416,12 +421,41 @@ bool Session::Reset(std::string* error) {
 std::int32_t* Session::BeginRestore(std::uint32_t n) {
   history_.assign(n, 0);
   position_ = n;
+  rope_offset_ = 0;
   last_logits_.assign(model_.config().n_vocab, 0.0f);
   verify_tokens_.clear();
   pass_logits_.clear();
   mtp_anchor_cached_ = false;
   mtp_anchor_tok_ = -1;
   return history_.data();
+}
+
+bool Session::InjectImageEmbeddings(float* d_dst, std::uint32_t pos_start,
+                                    std::uint32_t n, std::string* error) {
+  if (!images_ || n == 0) return true;
+  const auto spans = images_->Spans();
+  const std::uint32_t chunk_end = pos_start + n;
+  const std::size_t row_bytes =
+      static_cast<std::size_t>(model_.config().d_model) * sizeof(float);
+  for (std::size_t i = 0; i < spans.size(); ++i) {
+    const ImageSpan& s = spans[i];
+    const std::uint32_t ov_begin = std::max(pos_start, s.first);
+    const std::uint32_t ov_end = std::min(chunk_end, s.End());
+    if (ov_begin >= ov_end) continue;
+    const float* emb = images_->Embeddings(i, error);
+    if (!emb) return false;
+    const std::size_t src_row = ov_begin - s.first;
+    const std::size_t dst_row = ov_begin - pos_start;
+    const std::size_t rows = ov_end - ov_begin;
+    if (hipMemcpyAsync(d_dst + dst_row * model_.config().d_model,
+                       emb + src_row * model_.config().d_model,
+                       rows * row_bytes, hipMemcpyDeviceToDevice, stream_) !=
+        hipSuccess) {
+      if (error) *error = "ling32air: failed to inject image embeddings";
+      return false;
+    }
+  }
+  return true;
 }
 
 bool Session::Prompt(std::span<const std::int32_t> tokens, std::string* error) {
@@ -496,6 +530,8 @@ bool Session::Step(std::int32_t token, std::vector<float>* logits_out,
 
 bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
                           const float* d_h_in, std::uint32_t pos_start,
+                          const std::int32_t* d_rope_t,
+                          const std::int32_t* d_rope_hw, bool inject_images,
                           bool want_argmax, float* d_h_out,
                           std::int32_t* argmax_out, std::string* error) {
   if (!model_.has_mtp() || tokens.empty()) return true;
@@ -505,8 +541,11 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
   const bool batched = (n > kDecodeMax);
 
   std::int32_t host_pos[kPrefillMax];
+  std::int32_t host_rope_t[kPrefillMax];
   for (std::uint32_t i = 0; i < n; ++i) {
     host_pos[i] = static_cast<std::int32_t>(pos_start + i);
+    host_rope_t[i] =
+        static_cast<std::int32_t>(pos_start + i) + rope_offset_;
   }
   if (hipMemcpyAsync(d_tokens_, tokens.data(), n * sizeof(std::int32_t),
                      hipMemcpyHostToDevice, stream_) != hipSuccess ||
@@ -515,11 +554,23 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
     if (error) *error = "ling32air: failed to copy MTP tokens/positions";
     return false;
   }
+  const std::int32_t* rope_t_ptr = d_rope_t;
+  if (rope_t_ptr == nullptr && rope_offset_ != 0) {
+    if (hipMemcpyAsync(d_rope_t_, host_rope_t, n * sizeof(std::int32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to copy MTP rope_t";
+      return false;
+    }
+    rope_t_ptr = d_rope_t_;
+  }
+  const std::int32_t* q_rope_t = rope_t_ptr ? rope_t_ptr : d_pos_;
 
-  // 1. Embed tokens -> d_norm_, fuse RMSNorm(e, enorm) || RMSNorm(h, hnorm) -> d_mtp_eh_
+  // 1. Embed tokens (+ optional image embeddings) -> d_norm_, fuse RMSNorm
   if (!CheckKernel(ling32_embed_q8_0(model_.tok_embd().ptr, d_tokens_, n,
                                      cfg.d_model, d_norm_, stream_),
                    "mtp_embed", error) ||
+      (inject_images &&
+       !InjectImageEmbeddings(d_norm_, pos_start, n, error)) ||
       !CheckKernel(
           ling32_rms_norm_concat2(
               d_norm_, static_cast<const float*>(M.nextn_enorm.ptr), d_h_in,
@@ -561,7 +612,7 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
       !CheckKernel(
           ling32_mla_kv_prep_store(
               d_kva_, static_cast<const float*>(M.attn_kv_a_norm.ptr), mtp_kv_,
-              max_context_, d_pos_, nullptr, n, cfg.kv_lora_rank,
+              max_context_, d_pos_, rope_t_ptr, d_rope_hw, n, cfg.kv_lora_rank,
               cfg.qk_rope_head_dim, cfg.rope_freq_base, cfg.rms_norm_eps,
               stream_),
           "mtp_kv_prep", error) ||
@@ -572,9 +623,9 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
                      cfg.mla_dk, stream_, "mtp_wk_b", error) ||
       !CheckKernel(
           ling32_mrope_neox(
-              d_q_, d_pos_, nullptr, n, cfg.n_head, q_total, cfg.qk_head_dim,
-              cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.rope_freq_base,
-              d_q_abs_ + cfg.kv_lora_rank,
+              d_q_, q_rope_t, d_rope_hw, n, cfg.n_head, q_total,
+              cfg.qk_head_dim, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim,
+              cfg.rope_freq_base, d_q_abs_ + cfg.kv_lora_rank,
               static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk, cfg.mla_dk,
               stream_),
           "mtp_q_mrope", error)) {
@@ -789,8 +840,9 @@ bool Session::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
     std::int32_t draft_tok = 0;
     const std::int32_t one[1] = {cur_tok};
     if (!RunMtpLayer(std::span<const std::int32_t>(one, 1), cur_h,
-                     position_ + step, /*want_argmax=*/true, d_mtp_h_tmp_,
-                     &draft_tok, error)) {
+                     position_ + step, nullptr, nullptr,
+                     /*inject_images=*/false, /*want_argmax=*/true,
+                     d_mtp_h_tmp_, &draft_tok, error)) {
       return false;
     }
     out_drafts->push_back(draft_tok);
@@ -888,7 +940,8 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
         if (!RunMtpLayer(
                 std::span<const std::int32_t>(verify_tokens_.data() + 1,
                                              kept - 1),
-                d_h_nextn_, position_ + 1, /*want_argmax=*/false, nullptr,
+                d_h_nextn_, position_ + 1, nullptr, nullptr,
+                /*inject_images=*/false, /*want_argmax=*/false, nullptr,
                 nullptr, error)) {
           return false;
         }
@@ -909,7 +962,8 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
       }
       if (!RunMtpLayer(
               std::span<const std::int32_t>(verify_tokens_.data(), kept),
-              d_h_shift_, position_, /*want_argmax=*/false, nullptr, nullptr,
+              d_h_shift_, position_, nullptr, nullptr,
+              /*inject_images=*/false, /*want_argmax=*/false, nullptr, nullptr,
               error)) {
         return false;
       }
@@ -944,8 +998,45 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   const bool batched = (n > kDecodeMax);
 
   std::int32_t host_pos[kPrefillMax];
+  std::int32_t host_rope_t[kPrefillMax];
+  std::int32_t host_rope_hw[2 * kPrefillMax];
+  std::int32_t cur_offset = rope_offset_;
+  bool has_2d = false;
+  bool need_rope_t = (cur_offset != 0);
+  const auto spans = images_ ? images_->Spans() : std::span<const ImageSpan>{};
+
   for (std::uint32_t i = 0; i < n; ++i) {
-    host_pos[i] = static_cast<std::int32_t>(pos_start + i);
+    const std::uint32_t idx = pos_start + i;
+    host_pos[i] = static_cast<std::int32_t>(idx);
+    const ImageSpan* hit = nullptr;
+    for (const auto& s : spans) {
+      if (idx >= s.first && idx < s.End()) {
+        hit = &s;
+        break;
+      }
+    }
+    if (hit != nullptr) {
+      const std::int32_t p0 =
+          static_cast<std::int32_t>(hit->first) + cur_offset;
+      const std::uint32_t local = idx - hit->first;
+      const std::int32_t y = static_cast<std::int32_t>(local / hit->width);
+      const std::int32_t x = static_cast<std::int32_t>(local % hit->width);
+      host_rope_t[i] = p0;
+      host_rope_hw[2 * i] = p0 + y;
+      host_rope_hw[2 * i + 1] = p0 + x;
+      has_2d = true;
+      need_rope_t = true;
+      if (idx + 1 == hit->End()) {
+        cur_offset += static_cast<std::int32_t>(hit->RopeSpan()) -
+                      static_cast<std::int32_t>(hit->Rows());
+      }
+    } else {
+      const std::int32_t p = static_cast<std::int32_t>(idx) + cur_offset;
+      host_rope_t[i] = p;
+      host_rope_hw[2 * i] = p;
+      host_rope_hw[2 * i + 1] = p;
+      if (cur_offset != 0) need_rope_t = true;
+    }
   }
 
   if (hipMemcpyAsync(d_tokens_, tokens.data(), n * sizeof(std::int32_t),
@@ -955,6 +1046,25 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     if (error) *error = "ling32air: failed to copy chunk tokens/positions";
     return false;
   }
+  const std::int32_t* rope_t_ptr = nullptr;
+  const std::int32_t* rope_hw_ptr = nullptr;
+  if (need_rope_t) {
+    if (hipMemcpyAsync(d_rope_t_, host_rope_t, n * sizeof(std::int32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to copy chunk rope_t";
+      return false;
+    }
+    rope_t_ptr = d_rope_t_;
+  }
+  if (has_2d) {
+    if (hipMemcpyAsync(d_rope_hw_, host_rope_hw, 2u * n * sizeof(std::int32_t),
+                       hipMemcpyHostToDevice, stream_) != hipSuccess) {
+      if (error) *error = "ling32air: failed to copy chunk rope_hw";
+      return false;
+    }
+    rope_hw_ptr = d_rope_hw_;
+  }
+  const std::int32_t* q_rope_t = rope_t_ptr ? rope_t_ptr : d_pos_;
 
   if (model_.tok_embd().type != LING32_TYPE_Q8_0) {
     if (error) *error = "ling32air: token_embd.weight must be Q8_0";
@@ -962,7 +1072,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
   }
   if (!CheckKernel(ling32_embed_q8_0(model_.tok_embd().ptr, d_tokens_, n,
                                      cfg.d_model, d_hidden_, stream_),
-                   "embed_q8_0", error)) {
+                   "embed_q8_0", error) ||
+      (has_2d && !InjectImageEmbeddings(d_hidden_, pos_start, n, error))) {
     return false;
   }
 
@@ -1085,8 +1196,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       if (!CheckKernel(
               ling32_mla_kv_prep_store(
                   d_kva_, static_cast<const float*>(L.attn_kv_a_norm.ptr),
-                  mla_kv_[midx], max_context_, d_pos_, nullptr, n,
-                  cfg.kv_lora_rank, cfg.qk_rope_head_dim, cfg.rope_freq_base,
+                  mla_kv_[midx], max_context_, d_pos_, rope_t_ptr, rope_hw_ptr,
+                  n, cfg.kv_lora_rank, cfg.qk_rope_head_dim, cfg.rope_freq_base,
                   cfg.rms_norm_eps, stream_),
               "mla_kv_prep_store", error)) {
         return false;
@@ -1102,7 +1213,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
 
       if (!CheckKernel(
               ling32_mrope_neox(
-                  d_q_, d_pos_, nullptr, n, cfg.n_head, q_total,
+                  d_q_, q_rope_t, rope_hw_ptr, n, cfg.n_head, q_total,
                   cfg.qk_head_dim, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim,
                   cfg.rope_freq_base, d_q_abs_ + cfg.kv_lora_rank,
                   static_cast<std::uint64_t>(cfg.n_head) * cfg.mla_dk,
@@ -1489,8 +1600,9 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         return false;
       }
     }
-    if (!RunMtpLayer(tokens, d_h_shift_, pos_start, /*want_argmax=*/false,
-                     nullptr, nullptr, error)) {
+    if (!RunMtpLayer(tokens, d_h_shift_, pos_start, rope_t_ptr, rope_hw_ptr,
+                     /*inject_images=*/has_2d, /*want_argmax=*/false, nullptr,
+                     nullptr, error)) {
       return false;
     }
     if (hipMemcpyAsync(
@@ -1501,6 +1613,8 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
       return false;
     }
   }
+
+  rope_offset_ = cur_offset;
 
   if (compute_last_logits) {
     if (hipStreamSynchronize(stream_) != hipSuccess) {

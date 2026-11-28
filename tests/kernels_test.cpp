@@ -976,7 +976,8 @@ void TestMlaSuite() {
   auto* d_cache = Device(cache_h);
   auto* d_mpos = Device(m_pos);
   Expect(ling32_mla_kv_prep_store(d_kva, d_kvn, d_cache, ring, d_mpos, nullptr,
-                                  m_n, kv_lora, n_rot, base, eps, nullptr) == 0,
+                                  nullptr, m_n, kv_lora, n_rot, base, eps,
+                                  nullptr) == 0,
          "mla_kv_prep_store");
 
   // Mirror prep+store in host cache_h

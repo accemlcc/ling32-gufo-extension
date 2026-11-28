@@ -8,8 +8,9 @@ Code this extension copies or adapts from elsewhere, and where it came from.
 | `kernels/rocm/ling32_gemv_tasks.hpp`, `kernels/rocm/ling32_gemv.hip.cpp` | Adapted from `franzmoca/hy4-gufo-extension` / `ds41-gufo-extension` (`hy4_gemv_tasks.hpp`, `hy4_gemv.hip.cpp`) | Extended with `Q4_0` support (for MTP `blk.42`) and `bailingmoe3` SwiGLU clamp (`min(silu(gate), limit) * clamp(up, +-limit)`) |
 | `kernels/rocm/ling32_f16_mm.hip.cpp` | Adapted from `franzmoca/hy4-gufo-extension` / `ds41-gufo-extension` (`hy4_f16_mm.hip.cpp`) | Extended with `Q5_K`, `Q4_0`, fused residual add, and `bailingmoe3` post-SiLU SwiGLU clamp |
 | `prompt_lookup.hpp` | Adapted from `franzmoca/hy4-gufo-extension` / `ds41-gufo-extension` (`prompt_lookup.hpp`) | Agreement-gated prompt lookup for lossless speculative copy proposals |
+| `image_resize.{hpp,cpp}`, `image_cache.{hpp,cpp}`, `vision_prompt.{hpp,cpp}`, `kernels/rocm/ling32_vision.hip.cpp` | Adapted from `franzmoca/hy4-gufo-extension` (`image_resize`, `image_cache`, `vision_prompt`, `hy4_vision.hip.cpp` WMMA `FusedAttention` originally from `gemma4-gufo-extension`) | Extended with fused QKV unpack + 2D Vision RoPE (`GGML_ROPE_TYPE_VISION`), `gelu_pytorch_tanh`, and Ling-3.2-air `ling3vl` (`qwen3_moe_vit`) spatial merger |
 
 Reference implementations (not copied):
 
-- Mainline `llama.cpp` (`src/models/bailingmoe3.cpp`, `src/models/delta-net-base.cpp`): correctness oracle on the same GGUF.
-- `inclusionAI/Ling-3.2-air` (`config.json`, `tokenizer.chat_template`): model hyperparameters and framing specification.
+- Mainline `llama.cpp` (`src/models/bailingmoe3.cpp`, `src/models/delta-net-base.cpp`, `tools/mtmd/models/ling3vl.cpp`): correctness oracle on the same GGUF and `mmproj`.
+- `inclusionAI/Ling-3.2-air` (`config.json`, `preprocessor_config.json`, `tokenizer.chat_template`): model hyperparameters, vision preprocessing, and framing specification.

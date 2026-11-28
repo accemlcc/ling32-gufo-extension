@@ -177,6 +177,26 @@ class Model {
   std::vector<void*> owned_allocs_;
 };
 
+struct ImageSpan {
+  std::uint32_t first = 0;   // first <|image_pad|> token index
+  std::uint32_t height = 0;  // merged grid height (oh = px_h / 32)
+  std::uint32_t width = 0;   // merged grid width  (ow = px_w / 32)
+  [[nodiscard]] std::uint32_t Rows() const noexcept { return height * width; }
+  [[nodiscard]] std::uint32_t End() const noexcept { return first + Rows(); }
+  [[nodiscard]] std::uint32_t RopeSpan() const noexcept {
+    return height > width ? height : width;
+  }
+};
+
+class ImageInputs {
+ public:
+  virtual ~ImageInputs() = default;
+  [[nodiscard]] virtual std::span<const ImageSpan> Spans() const = 0;
+  /// Device FP32 embeddings [span.Rows()][d_model] for image `index`.
+  [[nodiscard]] virtual const float* Embeddings(std::size_t index,
+                                                std::string* error) = 0;
+};
+
 class Session {
  public:
   static constexpr std::uint32_t kVerifyMax = 8;
@@ -232,6 +252,17 @@ class Session {
     write_hook_data_ = data;
   }
 
+  /// Attach multimodal image inputs for upcoming prefill chunks.
+  void SetImages(std::shared_ptr<ImageInputs> images) {
+    images_ = std::move(images);
+  }
+
+  /// Current M-RoPE offset (`rope_pos - kv_pos`) for text tokens.
+  [[nodiscard]] std::int32_t rope_offset() const noexcept {
+    return rope_offset_;
+  }
+  void SetRopeOffset(std::int32_t offset) noexcept { rope_offset_ = offset; }
+
   /// Prepare the session to receive a restored state of `n` tokens.
   std::int32_t* BeginRestore(std::uint32_t n);
 
@@ -280,17 +311,20 @@ class Session {
                  std::string* error);
 
   bool RunMtpLayer(std::span<const std::int32_t> tokens, const float* d_h_in,
-                   std::uint32_t pos_start, bool want_argmax,
-                   float* d_h_out, std::int32_t* argmax_out,
+                   std::uint32_t pos_start, const std::int32_t* d_rope_t,
+                   const std::int32_t* d_rope_hw, bool inject_images,
+                   bool want_argmax, float* d_h_out, std::int32_t* argmax_out,
                    std::string* error);
 
   const Model& model_;
   std::uint32_t max_context_ = 0;
   std::uint32_t position_ = 0;
+  std::int32_t rope_offset_ = 0;
   std::uint64_t state_bytes_ = 0;
   hipStream_t stream_ = nullptr;
   WriteHook write_hook_ = nullptr;
   void* write_hook_data_ = nullptr;
+  std::shared_ptr<ImageInputs> images_;
   std::vector<std::int32_t> history_;
   std::vector<float> last_logits_;
 
@@ -327,9 +361,14 @@ class Session {
   std::int32_t* d_argmax_ = nullptr;  // [kVerifyMax]
   float* d_verify_logits_ = nullptr;  // [kVerifyMax][n_vocab]
 
-  // Reusable per-chunk scratch (sized for kPrefillMax = 256 tokens)
+  bool InjectImageEmbeddings(float* d_dst, std::uint32_t pos_start,
+                             std::uint32_t n, std::string* error);
+
+  // Reusable per-chunk scratch (sized for kPrefillMax = 512 tokens)
   std::int32_t* d_tokens_ = nullptr;
   std::int32_t* d_pos_ = nullptr;
+  std::int32_t* d_rope_t_ = nullptr;
+  std::int32_t* d_rope_hw_ = nullptr;
   float* d_hidden_ = nullptr;            // [256][2560]
   float* d_norm_ = nullptr;              // [256][2560]
   std::uint16_t* d_norm_h_ = nullptr;    // [256][2560] FP16 for WMMA

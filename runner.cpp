@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/gguf_identity.hpp>
 #include <gufo/ext/host.hpp>
@@ -23,17 +24,20 @@
 
 #include "chat_template.hpp"
 #include "continuation_adapter.hpp"
+#include "image_cache.hpp"
 #include "prompt_lookup.hpp"
 #include "runtime/ling32_runtime.hpp"
+#include "runtime/ling32_vision.hpp"
 #include "runtime/tokenizer.hpp"
 #include "text_contract.hpp"
+#include "vision_prompt.hpp"
 
 namespace gufo::models::ling32_air {
 namespace {
 
 using namespace gufo::ext;
 
-constexpr std::string_view kStateAbi = "ling32-air-gfx1151-state-v2";
+constexpr std::string_view kStateAbi = "ling32-air-gfx1151-state-v3";
 // At 32K context, 7 MLA + 1 MTP layers take ~302 MiB + 78.6 MiB KDA.
 constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::size_t kBatchTransferStreams = 8;
@@ -82,6 +86,62 @@ std::vector<std::uint8_t> ProcessIdentity(const void* model,
   return {canonical.begin(), canonical.end()};
 }
 
+class ImageSource final : public ImageInputs {
+ public:
+  ImageSource(std::shared_ptr<const ImagePrompt> prompt, VisionEncoder& encoder)
+      : prompt_(std::move(prompt)),
+        encoder_(&encoder),
+        rows_(prompt_->images.size()) {
+    for (const auto& image : prompt_->images) spans_.push_back(image.span);
+  }
+
+  [[nodiscard]] std::span<const ImageSpan> Spans() const override {
+    return spans_;
+  }
+
+  [[nodiscard]] const float* Embeddings(std::size_t index,
+                                        std::string* error) override {
+    auto& rows = rows_.at(index);
+    if (!rows) {
+      const auto& image = prompt_->images[index];
+      const core::Image& pixels = image.image->pixels;
+      rows = encoder_->Encode(pixels.pixels.data(), pixels.width, pixels.height,
+                              error);
+      if (!rows) return nullptr;
+      if (rows->rows() != image.span.Rows()) {
+        rows.reset();
+        if (error) {
+          *error = "ling32 vision: encoder row count differs from prompt";
+        }
+        return nullptr;
+      }
+    }
+    return rows->data();
+  }
+
+  [[nodiscard]] const ImagePrompt* prompt() const { return prompt_.get(); }
+
+ private:
+  std::shared_ptr<const ImagePrompt> prompt_;
+  VisionEncoder* encoder_;
+  std::vector<ImageSpan> spans_;
+  std::vector<std::shared_ptr<const DeviceRows>> rows_;
+};
+
+class ImageContext final : public TextPromptContext {
+ public:
+  std::shared_ptr<const ImagePrompt> prompt;
+  [[nodiscard]] std::size_t PrefillStop(std::size_t position,
+                                        bool up) const override {
+    for (const auto& image : prompt->images) {
+      if (position > image.span.first && position < image.span.End()) {
+        return up ? image.span.End() : image.span.first;
+      }
+    }
+    return position;
+  }
+};
+
 class Ling32TextRunnerState final : public TextRunnerState {
  public:
   Ling32TextRunnerState(Session& session, cache::Adapter& adapter,
@@ -92,6 +152,7 @@ class Ling32TextRunnerState final : public TextRunnerState {
     (void)adapter_->Invalidate(*slot_);
     position_ = 0;
     lookup_.Clear();
+    set_images(nullptr);
   }
 
   [[nodiscard]] Session& session() const { return *session_; }
@@ -100,8 +161,16 @@ class Ling32TextRunnerState final : public TextRunnerState {
   [[nodiscard]] lookup::PromptLookup<std::int32_t>& lookup() {
     return lookup_;
   }
+  [[nodiscard]] const std::shared_ptr<ImageSource>& images() const {
+    return images_;
+  }
+  void set_images(std::shared_ptr<ImageSource> images) {
+    images_ = std::move(images);
+    session_->SetImages(images_);
+  }
 
  private:
+  std::shared_ptr<ImageSource> images_;
   lookup::PromptLookup<std::int32_t> lookup_;
   Session* session_{nullptr};
   cache::Adapter* adapter_{nullptr};
@@ -152,8 +221,10 @@ class Ling32TextRunner final : public HipTextModelRunner {
  public:
   Ling32TextRunner(std::shared_ptr<Model> model, std::string model_name,
                    std::uint32_t max_context, std::string artifact_fingerprint,
-                   std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts)
+                   std::size_t sessions, bool use_mtp, std::uint32_t mtp_drafts,
+                   std::shared_ptr<VisionEncoder> vision)
       : model_(std::move(model)),
+        vision_(std::move(vision)),
         model_name_(std::move(model_name)),
         max_context_(max_context),
         sessions_(sessions),
@@ -214,7 +285,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
         .max_context = max_context_,
         .capabilities =
             TextRunnerCapabilities{
-                .supports_vision = false,
+                .supports_vision = vision_ != nullptr,
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
@@ -240,8 +311,9 @@ class Ling32TextRunner final : public HipTextModelRunner {
       capacity = free_bytes;
     }
     return {
-        .resident_weights_bytes =
-            static_cast<std::size_t>(model_->weight_bytes()),
+        .resident_weights_bytes = static_cast<std::size_t>(
+            model_->weight_bytes() +
+            (vision_ ? vision_->ResidentBytes() : 0)),
         .state_capacity_bytes = capacity,
         .per_request_state_bytes = std::nullopt,
         .temporary_scratch_bytes = std::nullopt,
@@ -281,6 +353,9 @@ class Ling32TextRunner final : public HipTextModelRunner {
 
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
+    if (HasImages(request)) {
+      return RunnerTokens(PrepareImages(request)->tokens);
+    }
     std::vector<ContentSpan> spans;
     const std::string rendered = RenderChat(request, nullptr, &spans);
     auto tokens =
@@ -307,6 +382,21 @@ class Ling32TextRunner final : public HipTextModelRunner {
 
   [[nodiscard]] std::optional<TextPreparedPrompt> PreparePrompt(
       const ChatRequest& request) const override {
+    if (HasImages(request)) {
+      auto prompt = PrepareImages(request);
+      auto context = std::make_shared<ImageContext>();
+      context->cache_identity = prompt->cache_identity;
+      for (const auto& image : prompt->images) {
+        const auto identity = prompt->IdentityForPrefix(image.span.first);
+        context->cache_prefixes.push_back(
+            {image.span.first, {identity.begin(), identity.end()}});
+      }
+      TextPreparedPrompt prepared{RunnerTokens(prompt->tokens), nullptr};
+      prepared.cache_prefix_tokens = prompt->stable_prefix_tokens;
+      context->prompt = std::move(prompt);
+      prepared.context = std::move(context);
+      return prepared;
+    }
     std::vector<ContentSpan> spans;
     std::size_t stable = 0;
     const std::string rendered = RenderChat(request, nullptr, &spans, &stable);
@@ -317,6 +407,32 @@ class Ling32TextRunner final : public HipTextModelRunner {
     prepared.cache_prefix_tokens = model_->tokenizer().TokensBefore(
         rendered, stable, prepared.tokens.size(), spans);
     return prepared;
+  }
+
+  [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
+      const ChatRequest& request) const override {
+    if (HasImages(request)) {
+      return PrepareImages(request)->tokens.size();
+    }
+    return TextModelRunner::CountPromptTokens(request);
+  }
+
+  void SetPromptContext(
+      TextRunnerState& state,
+      std::shared_ptr<const TextPromptContext> context) const override {
+    auto& ling = RequireState(state);
+    if (!context) {
+      ling.set_images(nullptr);
+      return;
+    }
+    const auto* image = dynamic_cast<const ImageContext*>(context.get());
+    if (image == nullptr || !vision_) {
+      throw std::invalid_argument("invalid Ling-3.2-air prompt context");
+    }
+    if (ling.images() && ling.images()->prompt() == image->prompt.get()) {
+      return;
+    }
+    ling.set_images(std::make_shared<ImageSource>(image->prompt, *vision_));
   }
 
   [[nodiscard]] std::string Decode(
@@ -336,6 +452,22 @@ class Ling32TextRunner final : public HipTextModelRunner {
     RequireState(state).lookup().BeginRequest();
   }
 
+  [[nodiscard]] static std::size_t StepTokens(
+      const Ling32TextRunnerState& ling, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) {
+    std::size_t consumed =
+        std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
+    if (const auto& images = ling.images()) {
+      for (const auto& span : images->Spans()) {
+        const std::size_t end = offset + consumed;
+        if (end > span.first && end < span.End()) {
+          consumed = (span.first > offset ? span.first : span.End()) - offset;
+        }
+      }
+    }
+    return consumed;
+  }
+
   [[nodiscard]] TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
@@ -348,7 +480,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
       throw std::logic_error("Ling-3.2-air prefill has no remaining input");
     }
     const std::size_t consumed =
-        std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
+        StepTokens(ling, prompt, offset, max_input_tokens);
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
     ling.lookup().BeginRequest();
     std::string error;
@@ -548,7 +680,25 @@ class Ling32TextRunner final : public HipTextModelRunner {
                 sampler.config().logprobs)};
   }
 
+  [[nodiscard]] static bool HasImages(const ChatRequest& request) noexcept {
+    return std::ranges::any_of(
+        request.messages, [](const auto& m) { return !m.images.empty(); });
+  }
+
+  [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
+      const ChatRequest& request) const {
+    if (!vision_) {
+      throw std::invalid_argument(
+          "Ling-3.2-air vision requires an mmproj GGUF (--mmproj)");
+    }
+    return std::make_shared<ImagePrompt>(PrepareImagePrompt(
+        model_->tokenizer(), request, vision_->Identity(), max_context_,
+        &image_cache_));
+  }
+
   std::shared_ptr<Model> model_;
+  std::shared_ptr<VisionEncoder> vision_;
+  mutable ImageCache image_cache_;
   std::string model_name_;
   std::uint32_t max_context_;
   std::size_t sessions_;
@@ -627,6 +777,36 @@ std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
     return nullptr;
   }
 
+  // Vision sidecar: --mmproj, else a unique mmproj*.gguf beside the model.
+  std::string vision_path = options.vision_model_path;
+  if (vision_path.empty()) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> found;
+    const auto dir = std::filesystem::path(options.model_path).parent_path();
+    for (const auto& entry :
+         std::filesystem::directory_iterator(dir.empty() ? "." : dir, ec)) {
+      const auto fname = entry.path().filename().string();
+      if (fname.starts_with("mmproj") && entry.path().extension() == ".gguf") {
+        found.push_back(entry.path());
+      }
+    }
+    if (found.size() == 1) vision_path = found.front().string();
+  }
+  std::shared_ptr<VisionEncoder> vision;
+  if (!vision_path.empty()) {
+    std::unique_ptr<VisionEncoder> loaded_vision = VisionEncoder::Load(
+        vision_path, model->config().d_model, nullptr, &load_error);
+    if (!loaded_vision) {
+      set_error("Failed to load Ling-3.2-air vision sidecar: " + load_error);
+      return nullptr;
+    }
+    vision = std::move(loaded_vision);
+    server::Logger::Info(
+        "loader", "event=ling32air_vision_loaded resident_bytes=" +
+                      std::to_string(vision->ResidentBytes()) +
+                      " path=" + vision_path);
+  }
+
   std::string model_fingerprint = options.disk_cache.model_artifact_fingerprint;
   try {
     if (!options.disk_cache.directory.empty() && model_fingerprint.empty()) {
@@ -640,11 +820,12 @@ std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
             std::to_string(model->weight_bytes()) +
             " context=" + std::to_string(max_context) +
             " mtp=" + (use_mtp ? "on" : "off") +
-            " mtp_drafts=" + std::to_string(use_mtp ? mtp_drafts_opt : 0));
+            " mtp_drafts=" + std::to_string(use_mtp ? mtp_drafts_opt : 0) +
+            " vision=" + (vision ? "on" : "off"));
     return std::make_shared<Ling32TextRunner>(
         std::move(model), name, max_context, std::move(model_fingerprint),
         options.session_count, use_mtp,
-        static_cast<std::uint32_t>(mtp_drafts_opt));
+        static_cast<std::uint32_t>(mtp_drafts_opt), std::move(vision));
   } catch (const std::exception& e) {
     set_error(std::string("Ling-3.2-air runner init failed: ") + e.what());
     return nullptr;

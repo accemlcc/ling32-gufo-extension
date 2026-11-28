@@ -51,6 +51,16 @@ Live `gufo serve llm --speculative mtp` serving metrics:
 - Multi-turn text chat (232/256 cached prefix tokens via KDA+MLA+MTP component cache): **`53.1 tok/s`** HTTP decode, **5.4 ms** snapshot capture.
 - Multimodal vision chat (384×256 PNG via `mmproj-Ling-3.2-air-f16.gguf`, 96 image tokens + 3D M-RoPE + MTP): **`61.0 tok/s`** HTTP decode (`19.3 ms` mean inter-token latency), followed by **156/185 cached prefix tokens** on turn 2 (`ImageCache` + `rope_offset` persistence).
 
+### Optional decode speedup: dense-tensor requant ([`ling32-fastattn-requant`](https://github.com/accemlcc/ling32-fastattn-requant))
+
+In `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, the 350 trunk dense projections (`attn_*`, `ssm_{f,g}_a`, `*_shexp`, dense FFN) are stored in `Q8_0` and make up ~75% of active per-token decode bandwidth while representing <4% of file size. The companion tool [`accemlcc/ling32-fastattn-requant`](https://github.com/accemlcc/ling32-fastattn-requant) surgically downcasts only those 350 tensors in shards 1 & 2 (leaving all ~70 GiB routed experts, `output.weight`, MLA `wk_b`/`wv_b`, routers, MTP `blk.42`, and shard 3 untouched) with zero extension changes:
+
+| Preset | Plain `tg128` (`p512` / `p2048`) | `pp2048` | MTP `K=2` (`cap` / `long`) | 6-Lang Mean KLD (`15.3k tok`) |
+| --- | --- | ---: | --- | ---: |
+| **`q6q6`** *(recommended for MTP)* | `38.5` / **`39.5 tok/s`** *(+11%)* | `1,864 tok/s` | **`61.6`** / **`50.0 tok/s`** | **`0.0250`** (`94.7%` Top-1) |
+| **`q5q6`** *(balanced)* | **`41.7`** / **`40.7 tok/s`** *(+15%)* | `1,844 tok/s` | **`62.7`** / **`49.3 tok/s`** | **`0.0349`** (`93.6%` Top-1) |
+| **`q4q6`** *(max plain speed)* | **`44.7`** / **`43.5 tok/s`** *(+23%)* | **`1,945 tok/s`** | `61.7` / `45.1 tok/s` | **`0.0657`** (`91.4%` Top-1) |
+
 ## Build & Serve
 
 From a Gufo checkout at the revision pinned in `flake.nix` (inside `nix develop`):

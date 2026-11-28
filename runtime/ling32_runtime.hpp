@@ -1,0 +1,272 @@
+#ifndef LING32AIR_RUNTIME_LING32_RUNTIME_HPP_
+#define LING32AIR_RUNTIME_LING32_RUNTIME_HPP_
+
+// Multi-shard GGUF HIP model loader and single-session autoregressive runtime
+// for inclusionAI/Ling-3.2-air (bailingmoe3) on gfx1151.
+
+#include <hip/hip_runtime_api.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "runtime/tokenizer.hpp"
+
+namespace gufo::models::ling32_air {
+
+struct Config {
+  std::uint32_t block_count = 43;
+  std::uint32_t nextn_layers = 1;
+  std::uint32_t n_layer = 42;  // trunk layers = block_count - nextn_layers
+  std::uint32_t context_length = 262144;
+  std::uint32_t d_model = 2560;
+  std::uint32_t d_ff = 6144;
+  std::uint32_t n_head = 32;
+  std::uint32_t n_vocab = 157184;
+  std::uint32_t leading_dense = 2;
+
+  // KDA (linear recurrent attention)
+  std::uint32_t kda_head_dim = 128;
+  std::uint32_t kda_d_inner = 4096;  // n_head * kda_head_dim
+  std::uint32_t ssm_d_conv = 4;
+  float kda_gate_lower_bound = -5.0f;
+
+  // MLA (latent attention)
+  std::uint32_t kv_lora_rank = 512;
+  std::uint32_t qk_rope_head_dim = 64;
+  std::uint32_t qk_head_dim = 192;
+  std::uint32_t qk_nope_head_dim = 128;
+  std::uint32_t v_head_dim = 128;
+  std::uint32_t mla_dk = 576;  // kv_lora_rank + qk_rope_head_dim
+  float rope_freq_base = 6000000.0f;
+  float rms_norm_eps = 1e-6f;
+
+  // Grouped top-k MoE
+  std::uint32_t n_expert = 512;
+  std::uint32_t n_expert_used = 8;
+  std::uint32_t n_group = 8;
+  std::uint32_t topk_group = 4;
+  std::uint32_t d_ff_exp = 768;
+  std::uint32_t d_ff_shexp = 768;
+  bool expert_weights_norm = true;
+  float expert_weights_scale = 2.5f;
+
+  // Per-layer hybrid structure & SwiGLU clamps (length = block_count)
+  std::vector<bool> is_kda;
+  std::vector<float> swiglu_clamp_exp;
+  std::vector<float> swiglu_clamp_shexp;
+
+  std::uint32_t n_kda_layers = 0;
+  std::uint32_t n_mla_layers = 0;
+};
+
+struct DeviceTensor {
+  void* ptr = nullptr;
+  int type = -1;
+  std::size_t bytes = 0;
+};
+
+struct LayerWeights {
+  bool is_kda = false;
+  bool is_dense_ffn = false;
+  std::uint32_t state_index = 0;  // index into KDA or MLA state arrays
+  float clamp_exp = 0.0f;
+  float clamp_shexp = 0.0f;
+
+  DeviceTensor attn_norm;
+
+  // KDA weights
+  DeviceTensor wq;
+  DeviceTensor wk;
+  DeviceTensor wv;
+  DeviceTensor ssm_conv1d_q;
+  DeviceTensor ssm_conv1d_k;
+  DeviceTensor ssm_conv1d_v;
+  DeviceTensor ssm_f_a;
+  DeviceTensor ssm_g_a;
+  DeviceTensor ssm_beta;
+  DeviceTensor ssm_a;
+  DeviceTensor ssm_dt_b;
+  DeviceTensor ssm_norm;
+
+  // MLA weights
+  DeviceTensor wkv_a_mqa;
+  DeviceTensor attn_kv_a_norm;
+  DeviceTensor wk_b;
+  DeviceTensor wv_b;
+  DeviceTensor attn_gate;
+
+  // Shared attention output
+  DeviceTensor wo;
+
+  // FFN
+  DeviceTensor ffn_norm;
+  // Dense FFN (layers 0..leading_dense-1)
+  DeviceTensor ffn_gate;
+  DeviceTensor ffn_up;
+  DeviceTensor ffn_down;
+
+  // MoE FFN (layers leading_dense..n_layer-1 + MTP)
+  DeviceTensor ffn_gate_inp;
+  DeviceTensor exp_probs_b;
+  DeviceTensor ffn_gate_exps;
+  DeviceTensor ffn_up_exps;
+  DeviceTensor ffn_down_exps;
+  std::uint64_t exp_gate_bytes = 0;
+  std::uint64_t exp_up_bytes = 0;
+  std::uint64_t exp_down_bytes = 0;
+  DeviceTensor ffn_gate_shexp;
+  DeviceTensor ffn_up_shexp;
+  DeviceTensor ffn_down_shexp;
+
+  // MTP (nextn) extra weights for layer n_layer
+  DeviceTensor nextn_eh_proj;
+  DeviceTensor nextn_enorm;
+  DeviceTensor nextn_hnorm;
+  DeviceTensor layer_output_norm;
+};
+
+class Model {
+ public:
+  ~Model();
+  Model(const Model&) = delete;
+  Model& operator=(const Model&) = delete;
+
+  static std::unique_ptr<Model> Load(const std::filesystem::path& gguf_path,
+                                     std::string* error);
+
+  [[nodiscard]] const Config& config() const noexcept { return config_; }
+  [[nodiscard]] const Tokenizer& tokenizer() const noexcept {
+    return *tokenizer_;
+  }
+  [[nodiscard]] std::uint64_t weight_bytes() const noexcept {
+    return weight_bytes_;
+  }
+  [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
+
+  [[nodiscard]] const DeviceTensor& tok_embd() const noexcept {
+    return tok_embd_;
+  }
+  [[nodiscard]] const DeviceTensor& output_norm() const noexcept {
+    return output_norm_;
+  }
+  [[nodiscard]] const DeviceTensor& output() const noexcept { return output_; }
+  [[nodiscard]] const std::vector<LayerWeights>& layers() const noexcept {
+    return layers_;
+  }
+  [[nodiscard]] const LayerWeights& mtp_layer() const noexcept {
+    return mtp_layer_;
+  }
+
+ private:
+  Model() = default;
+
+  Config config_;
+  std::unique_ptr<Tokenizer> tokenizer_;
+  DeviceTensor tok_embd_;
+  DeviceTensor output_norm_;
+  DeviceTensor output_;
+  std::vector<LayerWeights> layers_;
+  LayerWeights mtp_layer_;
+  bool has_mtp_ = false;
+  std::uint64_t weight_bytes_ = 0;
+  std::vector<void*> owned_allocs_;
+};
+
+class Session {
+ public:
+  ~Session();
+  Session(const Session&) = delete;
+  Session& operator=(const Session&) = delete;
+
+  static std::unique_ptr<Session> Create(const Model& model,
+                                         std::uint32_t max_context,
+                                         std::string* error);
+
+  bool Reset(std::string* error);
+
+  /// Evaluate `tokens` sequentially starting at position `position_`, updating
+  /// MLA KV caches and KDA recurrent/conv states in place.
+  /// If `logits_out` is non-null, writes the last token's `n_vocab` logits.
+  bool Evaluate(std::span<const std::int32_t> tokens,
+                std::vector<float>* logits_out, std::string* error);
+
+  /// Convenience single-token decode step returning greedy argmax token and
+  /// optionally filling `logits_out`.
+  bool Step(std::int32_t token, std::vector<float>* logits_out,
+            std::int32_t* argmax_out, std::string* error);
+
+  [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
+  [[nodiscard]] std::uint32_t max_context() const noexcept {
+    return max_context_;
+  }
+  [[nodiscard]] std::uint64_t state_bytes() const noexcept {
+    return state_bytes_;
+  }
+
+ private:
+  explicit Session(const Model& model, std::uint32_t max_context)
+      : model_(model), max_context_(max_context) {}
+
+  bool EvalChunk(std::span<const std::int32_t> tokens, std::uint32_t pos_start,
+                 bool compute_last_logits, std::vector<float>* logits_out,
+                 std::string* error);
+
+  const Model& model_;
+  std::uint32_t max_context_ = 0;
+  std::uint32_t position_ = 0;
+  std::uint64_t state_bytes_ = 0;
+  hipStream_t stream_ = nullptr;
+
+  // Persistent session state on device
+  // 7 MLA layers: [max_context][576] binary16
+  std::vector<std::uint16_t*> mla_kv_;
+  // 35 KDA layers: recurrent state [32][128][128] FP32
+  std::vector<float*> kda_state_;
+  // 35 KDA layers: Q, K, V conv states [4096][3] FP32 each
+  std::vector<float*> kda_conv_q_;
+  std::vector<float*> kda_conv_k_;
+  std::vector<float*> kda_conv_v_;
+
+  // Reusable per-chunk scratch (sized for kChunkMax = 16 tokens)
+  std::int32_t* d_tokens_ = nullptr;
+  std::int32_t* d_pos_ = nullptr;
+  float* d_hidden_ = nullptr;         // [16][2560]
+  float* d_norm_ = nullptr;           // [16][2560]
+  float* d_q_ = nullptr;              // [16][6144] (KDA Q 4096 or MLA Q 6144)
+  float* d_k_ = nullptr;              // [16][4096]
+  float* d_v_ = nullptr;              // [16][4096]
+  float* d_q_conv_ = nullptr;         // [16][4096]
+  float* d_k_conv_ = nullptr;         // [16][4096]
+  float* d_v_conv_ = nullptr;         // [16][4096]
+  float* d_f_a_ = nullptr;            // [16][4096]
+  float* d_g_a_ = nullptr;            // [16][4096]
+  float* d_beta_ = nullptr;           // [16][32] (KDA beta or MLA head gate)
+  float* d_attn_out_ = nullptr;       // [16][4096]
+  float* d_kva_ = nullptr;            // [16][576]
+  float* d_q_abs_ = nullptr;          // [16][32][576]
+  float* d_mla_ctx_ = nullptr;        // [16][32][512]
+  float* d_mla_work_ = nullptr;       // split-K scratch
+  std::uint64_t mla_work_floats_ = 0;
+  float* d_ffn_mid_ = nullptr;        // [16][6144] (dense FFN or shared exp)
+  float* d_router_logits_ = nullptr;  // [16][512]
+  std::int32_t* d_expert_ids_ = nullptr;  // [16][8]
+  float* d_expert_w_ = nullptr;       // [16][8]
+  float* d_exp_gate_ = nullptr;       // [16*8][768]
+  float* d_exp_up_ = nullptr;         // [16*8][768]
+  float* d_exp_mid_ = nullptr;        // [16*8][768]
+  float* d_exp_out_ = nullptr;        // [16*8][2560]
+  float* d_moe_sum_ = nullptr;        // [16][2560]
+  float* d_logits_ = nullptr;         // [n_vocab]
+  void* d_gemv_scratch_ = nullptr;
+
+  std::vector<void*> owned_allocs_;
+};
+
+}  // namespace gufo::models::ling32_air
+
+#endif  // LING32AIR_RUNTIME_LING32_RUNTIME_HPP_

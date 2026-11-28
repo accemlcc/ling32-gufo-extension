@@ -34,15 +34,34 @@
     "gufo_ling32air": {
       "requires": []
     },
+    "gufo_ling32air_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
     "ling32air_tokenize_probe": {
       "requires": [
         "testing"
       ],
       "role": "test"
     },
+    "ling32air_eval_probe": {
+      "requires": [
+        "testing",
+        "hip"
+      ],
+      "role": "test"
+    },
     "ling32air_chat_template_test": {
       "requires": [
         "testing"
+      ],
+      "role": "test"
+    },
+    "ling32air_kernels_test": {
+      "requires": [
+        "testing",
+        "hip"
       ],
       "role": "test"
     }

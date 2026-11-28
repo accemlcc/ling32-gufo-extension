@@ -23,6 +23,33 @@ if(TARGET gufo_ling32air)
   )
 endif()
 
+# Device side: HIP kernels and runtime.
+gufo_extension_target(
+  NAME gufo_ling32air_hip
+  SOURCES
+    runtime/ling32_forward.cpp
+    runtime/ling32_model.cpp
+  LINK_LIBRARIES
+    gufo_ling32air
+    gufo_ext_runtime
+    gufo_ext_core
+    gufo_ext_hip
+    Threads::Threads
+)
+
+if(TARGET gufo_ling32air_hip)
+  gufo_extension_hip_sources(gufo_ling32air_hip
+    SOURCES
+      kernels/rocm/ling32_gemv.hip.cpp
+      kernels/rocm/ling32_kda.hip.cpp
+      kernels/rocm/ling32_kernels.hip.cpp
+  )
+  target_compile_options(gufo_ling32air_hip PRIVATE
+    -O3 $<$<COMPILE_LANGUAGE:HIP>:-Wno-unused-command-line-argument>)
+  target_include_directories(gufo_ling32air_hip PUBLIC
+    "$<BUILD_INTERFACE:${GUFO_EXTENSION_BUILD_ROOT}>")
+endif()
+
 # Probes against a model GGUF: built by `ling32air_probes`.
 if(BUILD_TESTING AND NOT TARGET ling32air_probes)
   add_custom_target(ling32air_probes)
@@ -36,6 +63,17 @@ if(TARGET ling32air_tokenize_probe)
   set_target_properties(ling32air_tokenize_probe PROPERTIES
     EXCLUDE_FROM_ALL TRUE OUTPUT_NAME ling32_tokenize_probe)
   add_dependencies(ling32air_probes ling32air_tokenize_probe)
+endif()
+
+gufo_extension_target(
+  NAME ling32air_eval_probe
+  SOURCES tools/probe/eval_probe.cpp
+  LINK_LIBRARIES gufo_ling32air_hip gufo_ling32air gufo_ext_hip gufo_ext_core gufo_ext_runtime
+)
+if(TARGET ling32air_eval_probe)
+  set_target_properties(ling32air_eval_probe PROPERTIES
+    EXCLUDE_FROM_ALL TRUE OUTPUT_NAME ling32_eval_probe)
+  add_dependencies(ling32air_probes ling32air_eval_probe)
 endif()
 
 # Tests. Host contracts need no GPU.
@@ -64,6 +102,8 @@ endfunction()
 
 _ling32air_test(chat_template "cpu;tokenization;tools"
   LINK_LIBRARIES gufo_ling32air gufo_ext_core)
+_ling32air_test(kernels "hip;gpu;gfx1151"
+  LINK_LIBRARIES gufo_ling32air_hip gufo_ext_hip)
 
 install(FILES
   "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"

@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "name": "ling32air",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.29",
+  "entry": "ling32air_register",
+  "registration_target": "gufo_ling32air",
+  "depends": [],
+  "platforms": [
+    "linux"
+  ],
+  "packages": [
+    {
+      "name": "icu-uc",
+      "pkg_config": "icu-uc"
+    }
+  ],
+  "providers": [
+    {
+      "id": "ling32air",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:bailingmoe3"
+      ],
+      "model_ids": [
+        "Ling 3.2 Air"
+      ],
+      "target": "gufo_ling32air",
+      "entry": "ling32air_provider_register"
+    }
+  ],
+  "options": [],
+  "targets": {
+    "gufo_ling32air": {
+      "requires": []
+    },
+    "ling32air_tokenize_probe": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "ling32air_chat_template_test": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "licenses": [
+    "LICENSE"
+  ]
+}

@@ -35,15 +35,15 @@ Compatible with `Xylolabs/Ling-3.2-air-GGUF` (`Q4_K_M`, `Q5_K_M`) as well.
 
 ## Benchmarks on AMD Strix Halo (`gfx1151`, ROCm 10.1)
 
-### `gufo bench` (GPU-only, `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, Vision enabled)
+### `gufo bench` (GPU-only, `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, Vision enabled, `mtp=off`)
 
-| Prompt (`-p`) | Prefill (`pp`, tok/s) | Plain Decode (`tg128`, tok/s) |
+| Prompt (`-p`) | Prefill (`pp`, tok/s) | Plain Decode (`tg128`, tok/s, no MTP) |
 | --- | ---: | ---: |
-| `512` | **`1,400.8`** | `36.4` |
-| `2048` | **`1,926.0`** | `35.5` |
-| `4096` | **`1,828.0`** | `34.7` |
-| `8192` | **`1,696.3`** | `33.4` |
-| `16384` | **`1,566.2`** | `31.1` |
+| `512` | **`1,419.5`** | `36.3` |
+| `2048` | **`1,940.0`** | `35.5` |
+| `4096` | **`1,882.5`** | `34.8` |
+| `8192` | **`1,732.8`** | `33.5` |
+| `16384` | **`1,572.8`** | `31.1` |
 
 ### Speculative Decode (`--speculative mtp`, native `blk.42`, `K=2`)
 
@@ -65,11 +65,11 @@ Live `gufo serve llm --speculative mtp` serving metrics:
 
 In `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, the 350 trunk dense projections (`attn_*`, `ssm_{f,g}_a`, `*_shexp`, dense FFN) are stored in `Q8_0` and make up ~75% of active per-token decode bandwidth while representing <4% of file size. The companion tool [`accemlcc/ling32-fastattn-requant`](https://github.com/accemlcc/ling32-fastattn-requant) surgically downcasts only those 350 tensors in shards 1 & 2 (leaving all ~70 GiB routed experts, `output.weight`, MLA `wk_b`/`wv_b`, routers, MTP `blk.42`, and shard 3 untouched) with zero extension changes:
 
-| Preset | Plain `tg128` (`p512` / `p2048`) | `pp2048` | MTP `K=2` (`cap` / `long`) | 6-Lang Mean KLD (`15.3k tok`) |
+| Preset | Plain `tg128` (`p2048` / `p4096`, no MTP) | `pp2048` | MTP `K=2` (`cap` / `long`) | 6-Lang Mean KLD (`15.3k tok`, RoPE-fixed) |
 | --- | --- | ---: | --- | ---: |
-| **`q6q6`** *(recommended for MTP)* | `38.5` / **`39.5 tok/s`** *(+11%)* | `1,864 tok/s` | **`61.6`** / **`50.0 tok/s`** | **`0.0250`** (`94.7%` Top-1) |
-| **`q5q6`** *(balanced)* | **`41.7`** / **`40.7 tok/s`** *(+15%)* | `1,844 tok/s` | **`62.7`** / **`49.3 tok/s`** | **`0.0349`** (`93.6%` Top-1) |
-| **`q4q6`** *(max plain speed)* | **`44.7`** / **`43.5 tok/s`** *(+23%)* | **`1,945 tok/s`** | `61.7` / `45.1 tok/s` | **`0.0657`** (`91.4%` Top-1) |
+| **`q6q6`** *(recommended for MTP)* | **`39.5`** / `38.3 tok/s` *(+11%)* | `1,860 tok/s` | **`61.6`** / **`50.0 tok/s`** | **`0.0291`** (`94.8%` Top-1) |
+| **`q5q6`** *(balanced)* | **`39.9`** / `38.9 tok/s` *(+12%)* | `1,850 tok/s` | **`62.7`** / **`49.3 tok/s`** | **`0.0395`** (`93.9%` Top-1) |
+| **`q4q6`** *(max plain speed)* | **`43.1`** / **`42.0 tok/s`** *(+21%)* | `1,879 tok/s` | `61.7` / `45.1 tok/s` | **`0.0683`** (`91.8%` Top-1) |
 
 ## Build & Serve
 

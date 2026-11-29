@@ -471,22 +471,23 @@ __global__ void GemvQ4_0GroupedKernel(const BlockQ4_0* w, const float* x,
   }
 }
 
-// --------------------------------------------------------------- NEOX M-RoPE
+// --------------------------------------------------------- Interleaved M-RoPE
 
-// LLAMA_ROPE_TYPE_MROPE: NEOX half-split pairs (i, i + n_rot/2),
-// sections [8, 12, 12] for n_rot = 64 (pairs 0..7 -> T, 8..19 -> H, 20..31 -> W).
-__device__ __forceinline__ void MropeNeoxPair(float* row, float* dst,
-                                              const int32_t* pos,
-                                              const int32_t* pos_hw, uint32_t t,
-                                              uint32_t i, uint32_t n_rot,
-                                              float base) {
-  const uint32_t half = n_rot / 2;
+// Ling-3.2 (BailingMoeV3VL, rope_interleave=True / SGLang is_neox_style=False):
+// rotates adjacent channel pairs (2i, 2i+1) at inv_freq[i] = base^(-2i/n_rot).
+// For 3D video_rope with mrope_section = [T=8, H=12, W=12] (n_rot = 64):
+//   pairs 0..23 (H+W): even i -> H (pos_hw[2*t]), odd i -> W (pos_hw[2*t+1])
+//   pairs 24..31 (T):  T (pos[t])
+// For text tokens (pos_hw == nullptr), all pairs 0..31 use pos[t].
+__device__ __forceinline__ void MropeInterleavePair(float* row, float* dst,
+                                                    const int32_t* pos,
+                                                    const int32_t* pos_hw,
+                                                    uint32_t t, uint32_t i,
+                                                    uint32_t n_rot,
+                                                    float base) {
   int32_t p = pos[t];
-  if (pos_hw != nullptr) {
-    if (i >= 8 && i < 20)
-      p = pos_hw[2 * t];
-    else if (i >= 20 && i < 32)
-      p = pos_hw[2 * t + 1];
+  if (pos_hw != nullptr && i < 24) {
+    p = pos_hw[2 * t + (i & 1u)];
   }
   const double theta =
       static_cast<double>(p) *
@@ -494,15 +495,17 @@ __device__ __forceinline__ void MropeNeoxPair(float* row, float* dst,
           -2.0 * static_cast<double>(i) / static_cast<double>(n_rot));
   const float s = static_cast<float>(sin(theta));
   const float c = static_cast<float>(cos(theta));
-  const float x0 = row[i];
-  const float x1 = row[i + half];
+  const uint32_t idx0 = 2u * i;
+  const uint32_t idx1 = idx0 + 1u;
+  const float x0 = row[idx0];
+  const float x1 = row[idx1];
   const float y0 = x0 * c - x1 * s;
   const float y1 = x0 * s + x1 * c;
-  row[i] = y0;
-  row[i + half] = y1;
+  row[idx0] = y0;
+  row[idx1] = y1;
   if (dst) {
-    dst[i] = y0;
-    dst[i + half] = y1;
+    dst[idx0] = y0;
+    dst[idx1] = y1;
   }
 }
 
@@ -520,7 +523,7 @@ __global__ void MropeNeoxKernel(float* x, const int32_t* pos,
   const uint32_t i = idx % pairs;
   float* row = x + t * tok_stride + h * head_stride + offset;
   float* d = dst ? dst + t * dst_tok + h * dst_head : nullptr;
-  MropeNeoxPair(row, d, pos, pos_hw, t, i, n_rot, base);
+  MropeInterleavePair(row, d, pos, pos_hw, t, i, n_rot, base);
 }
 
 __global__ void __launch_bounds__(kBlock)
@@ -536,7 +539,8 @@ __global__ void __launch_bounds__(kBlock)
   RmsNormRow(row, kv_norm, row, kv_lora, eps, scratch);
   const int32_t* t_pos = rope_t != nullptr ? rope_t : kv_pos;
   for (uint32_t i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
-    MropeNeoxPair(row + kv_lora, nullptr, t_pos, pos_hw, t, i, n_rot, base);
+    MropeInterleavePair(row + kv_lora, nullptr, t_pos, pos_hw, t, i, n_rot,
+                        base);
   }
   __syncthreads();
   const uint32_t slot = (uint32_t)kv_pos[t] % ring;

@@ -924,21 +924,19 @@ void TestMlaSuite() {
       const std::size_t base_x = t * tok_stride + h * head_stride + offset;
       const std::size_t base_d = t * dst_tok + h * dst_head + 512;
       for (uint32_t i = 0; i < half; ++i) {
-        const double p = (i < 8) ? pos[t]
-                         : (i < 20) ? pos_hw[2 * t]
-                                    : pos_hw[2 * t + 1];
+        const double p = (i < 24) ? pos_hw[2 * t + (i & 1u)] : pos[t];
         const double theta =
             p * std::pow(static_cast<double>(base),
                          -2.0 * static_cast<double>(i) / n_rot);
         const double c = std::cos(theta), s = std::sin(theta);
-        const double x0 = wx[base_x + i];
-        const double x1 = wx[base_x + i + half];
+        const double x0 = wx[base_x + 2 * i];
+        const double x1 = wx[base_x + 2 * i + 1];
         const double y0 = x0 * c - x1 * s;
         const double y1 = x0 * s + x1 * c;
-        wx[base_x + i] = y0;
-        wx[base_x + i + half] = y1;
-        wdst[base_d + i] = y0;
-        wdst[base_d + i + half] = y1;
+        wx[base_x + 2 * i] = y0;
+        wx[base_x + 2 * i + 1] = y1;
+        wdst[base_d + 2 * i] = y0;
+        wdst[base_d + 2 * i + 1] = y1;
       }
     }
   }
@@ -996,11 +994,11 @@ void TestMlaSuite() {
           static_cast<double>(m_pos[t]) *
           std::pow(static_cast<double>(base), -2.0 * i / n_rot);
       const double c = std::cos(theta), s = std::sin(theta);
-      const double x0 = kva[t * dk + kv_lora + i];
-      const double x1 = kva[t * dk + kv_lora + i + n_rot / 2];
-      cache_h[slot * dk + kv_lora + i] =
+      const double x0 = kva[t * dk + kv_lora + 2 * i];
+      const double x1 = kva[t * dk + kv_lora + 2 * i + 1];
+      cache_h[slot * dk + kv_lora + 2 * i] =
           HalfBits(static_cast<float>(x0 * c - x1 * s));
-      cache_h[slot * dk + kv_lora + i + n_rot / 2] =
+      cache_h[slot * dk + kv_lora + 2 * i + 1] =
           HalfBits(static_cast<float>(x0 * s + x1 * c));
     }
   }

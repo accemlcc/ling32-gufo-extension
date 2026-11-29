@@ -232,7 +232,7 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
       identity_.push_back(static_cast<std::uint8_t>(value >> (8 * i)));
     }
   };
-  put(3);  // Component layout version 3 (with optional MTP + M-RoPE rope_offset)
+  put(4);  // Component layout version 4 (interleaved RoPE + video_rope + MTP)
   put(enable_mtp_ ? 1u : 0u);
   put(context);
 }

@@ -219,10 +219,12 @@ int ling32_kda_recurrence_snap(const float* q, const float* k, const float* v,
 
 /* ---------------------------------------------------------------------- MLA */
 
-/* NEOX half-split M-RoPE (sections [8, 12, 12] of 32 pairs, n_rot = 64):
- * rotates (row[i], row[i + n_rot/2]) by p * base^(-2i / n_rot).
- * When pos_hw is NULL, all pairs use pos[t]. When non-NULL, pairs 0..7 use
- * pos[t], 8..19 use pos_hw[2*t], 20..31 use pos_hw[2*t + 1].
+/* Interleaved (adjacent-pair) M-RoPE matching BailingMoeV3VL
+ * apply_rotary_pos_emb_interleave + apply_video_rope (mrope_section [8,12,12],
+ * n_rot = 64): rotates (row[2i], row[2i+1]) by p * base^(-2i / n_rot).
+ * When pos_hw is NULL, all pairs use pos[t]. When non-NULL, pairs 0..23
+ * alternate H (even i: pos_hw[2*t]) and W (odd i: pos_hw[2*t + 1]), and
+ * pairs 24..31 use T (pos[t]).
  * Optional dst receives a copy of the rotated n_rot slice. */
 int ling32_mrope_neox(float* x, const int32_t* pos, const int32_t* pos_hw,
                       uint32_t n, uint32_t heads, uint64_t tok_stride,
@@ -230,7 +232,7 @@ int ling32_mrope_neox(float* x, const int32_t* pos, const int32_t* pos_hw,
                       float base, float* dst, uint64_t dst_tok,
                       uint64_t dst_head, hipStream_t stream);
 
-/* MLA KV prep: RMSNorm(kva[0:kv_lora], kv_norm, eps), NEOX M-RoPE on
+/* MLA KV prep: RMSNorm(kva[0:kv_lora], kv_norm, eps), interleaved M-RoPE on
  * kva[kv_lora:kv_lora+n_rot] using rope_t (or kv_pos if NULL) and pos_hw,
  * and store rounded binary16 row into cache at row kv_pos[t] % ring. */
 int ling32_mla_kv_prep_store(float* kva, const float* kv_norm, uint16_t* cache,

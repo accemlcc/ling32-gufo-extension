@@ -14,6 +14,16 @@ speculative decoding, `ling3vl` multimodal vision with 3D M-RoPE, and
 `gufo serve llm` with KDA+MLA+MTP+Vision component cache continuation). See
 [docs/PLAN.md](docs/PLAN.md) for the full roadmap.
 
+> **Important RoPE note (`ggml-org/llama.cpp#33079` fixed here):**
+> `inclusionAI/Ling-3.2-air` (`BailingMoeV3VL`, `rope_interleave=True` / SGLang
+> `is_neox_style=False`) rotates **adjacent channel pairs `(2i, 2i+1)`** with
+> the `apply_video_rope` section layout (`mrope_section = [8, 12, 12]` → pairs
+> `0..23` alternating H/W, pairs `24..31` T). Mainline `llama.cpp` M-RoPE
+> applies NEOX half-split pairs `(i, i+32)` on unpermuted GGUF weights, which
+> causes long-context repetition loops (`ggml-org/llama.cpp#33079`). This
+> extension implements the exact reference interleaved M-RoPE in
+> `kernels/rocm/ling32_kernels.hip.cpp` across all 7 MLA layers and MTP `blk.42`.
+
 ## Model files
 
 Recommended quant:
@@ -60,8 +70,6 @@ In `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, the 350 trunk dense projections (`attn_
 | **`q6q6`** *(recommended for MTP)* | `38.5` / **`39.5 tok/s`** *(+11%)* | `1,864 tok/s` | **`61.6`** / **`50.0 tok/s`** | **`0.0250`** (`94.7%` Top-1) |
 | **`q5q6`** *(balanced)* | **`41.7`** / **`40.7 tok/s`** *(+15%)* | `1,844 tok/s` | **`62.7`** / **`49.3 tok/s`** | **`0.0349`** (`93.6%` Top-1) |
 | **`q4q6`** *(max plain speed)* | **`44.7`** / **`43.5 tok/s`** *(+23%)* | **`1,945 tok/s`** | `61.7` / `45.1 tok/s` | **`0.0657`** (`91.4%` Top-1) |
-
-> **Long-context reasoning caveat:** In 12K–22K multi-turn agentic A/B tests without penalties, unmodified `Q4_K_M` completed 6/6 runs cleanly while `q6q6` hit the 3,000-token reasoning cap in 3/6 runs (and only gained ~2–3 tok/s with MTP at 12K+ context). For long-context agentic thinking, **stay on unmodified `Q4_K_M`**; reserve `ling32-fastattn-requant` for short/medium-context or non-thinking throughput (see its README for full A/B numbers).
 
 ## Build & Serve
 

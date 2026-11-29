@@ -31,8 +31,37 @@ struct BlockQ4_0 {
 static_assert(sizeof(BlockQ4_0) == 18, "Q4_0 block layout");
 
 __device__ __forceinline__ float WarpSum(float v) {
+#if defined(__gfx1151__)
+  auto xor_lane = [](float x, int offset) -> float {
+    const int b = __builtin_bit_cast(int, x);
+    int r = b;
+    switch (offset) {
+      case 1:
+        r = __builtin_amdgcn_update_dpp(0, b, 0x161, 0xF, 0xF, false);
+        break;
+      case 2:
+        r = __builtin_amdgcn_update_dpp(0, b, 0x162, 0xF, 0xF, false);
+        break;
+      case 4:
+        r = __builtin_amdgcn_update_dpp(0, b, 0x164, 0xF, 0xF, false);
+        break;
+      case 8:
+        r = __builtin_amdgcn_update_dpp(0, b, 0x168, 0xF, 0xF, false);
+        break;
+      case 16:
+        r = __builtin_amdgcn_permlanex16(b, b, 0x76543210, 0xfedcba98, false,
+                                         false);
+        break;
+    }
+    return __builtin_bit_cast(float, r);
+  };
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v += xor_lane(v, o);
+  return v;
+#else
   for (int o = warpSize / 2; o > 0; o >>= 1) v += __shfl_xor(v, o);
   return v;
+#endif
 }
 
 __device__ __forceinline__ float BlockSum(float v, float* scratch) {
@@ -557,7 +586,8 @@ __global__ void __launch_bounds__(kBlock)
 constexpr uint32_t kAttnDk = 576, kAttnDv = 512;
 constexpr uint32_t kAttnHpw = 4, kAttnWarps = 4,
                    kAttnHeadsPerBlock = kAttnHpw * kAttnWarps;
-constexpr uint32_t kAttnChunk = 32, kAttnSplits = 32;
+constexpr uint32_t kAttnChunk = 32, kAttnSplits = 40;
+constexpr uint32_t kAttnBatchHeads = 32, kAttnBatchTile = 8;
 
 using Half4 = __attribute__((__vector_size__(4 * sizeof(_Float16)))) _Float16;
 
@@ -660,12 +690,143 @@ __global__ void __launch_bounds__(32 * kAttnWarps)
   }
 }
 
+// Batched split-K MLA attention for all 32 heads x N decode/verify tokens
+// (N = 1..4) in a single 1024-thread block (1 warp per head). Loads each
+// 8-row KV tile cooperatively into LDS once so all 32 heads x N tokens share
+// a single DRAM pass over the latent KV cache (6x KV traffic reduction for
+// MTP K=2 N=3 verify, 2x for N=1 decode).
+template <uint32_t N>
+__global__ void __launch_bounds__(32 * kAttnBatchHeads, 1)
+    MlaSplitBatchedKernel(const float* __restrict__ q,
+                          const _Float16* __restrict__ cache, uint32_t ring,
+                          const int32_t* __restrict__ pos, float scale,
+                          float* __restrict__ work) {
+  __shared__ __attribute__((aligned(16)))
+      _Float16 s_kv[kAttnBatchTile][kAttnDk];
+
+  const uint32_t split = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t h = tid >> 5u;
+
+  uint32_t p_tok[N];
+  uint32_t max_keys = 0;
+#pragma unroll
+  for (uint32_t t = 0; t < N; ++t) {
+    p_tok[t] = (uint32_t)pos[t];
+    max_keys = max(max_keys, p_tok[t] + 1u);
+  }
+  const uint32_t chunks = (max_keys + kAttnChunk - 1u) / kAttnChunk;
+  const uint32_t splits = min(kAttnSplits, chunks);
+  if (split >= splits) return;
+  const uint32_t c_per = (chunks + splits - 1u) / splits;
+  const uint32_t k_lo = split * c_per * kAttnChunk;
+  const uint32_t k_hi = min(max_keys, (split + 1u) * c_per * kAttnChunk);
+
+  float4 qv[N][4];
+  float2 qr[N];
+#pragma unroll
+  for (uint32_t t = 0; t < N; ++t) {
+    const float* qh = q + ((uint64_t)t * kAttnBatchHeads + h) * kAttnDk;
+#pragma unroll
+    for (uint32_t s = 0; s < 4; ++s) {
+      qv[t][s] = *reinterpret_cast<const float4*>(qh + s * 128u + lane * 4u);
+    }
+    qr[t] = *reinterpret_cast<const float2*>(qh + kAttnDv + lane * 2u);
+  }
+
+  float m[N];
+  float d[N];
+  float4 acc[N][4];
+#pragma unroll
+  for (uint32_t t = 0; t < N; ++t) {
+    m[t] = -INFINITY;
+    d[t] = 0.0f;
+#pragma unroll
+    for (uint32_t s = 0; s < 4; ++s) acc[t][s] = float4{0, 0, 0, 0};
+  }
+
+  constexpr uint32_t kRowU4 = kAttnDk / 8u;  // 72 uint4s per 576-half row
+  for (uint32_t kp0 = k_lo; kp0 < k_hi; kp0 += kAttnBatchTile) {
+    __syncthreads();
+    if (tid < kAttnBatchTile * kRowU4) {
+      const uint32_t r = tid / kRowU4;
+      const uint32_t c = tid - r * kRowU4;
+      const uint32_t kp = kp0 + r;
+      if (kp < k_hi) {
+        *reinterpret_cast<uint4*>(&s_kv[r][c * 8u]) =
+            *reinterpret_cast<const uint4*>(
+                cache + (uint64_t)(kp % ring) * kAttnDk + c * 8u);
+      }
+    }
+    __syncthreads();
+    const uint32_t rows = min(kAttnBatchTile, k_hi - kp0);
+    for (uint32_t r = 0; r < rows; ++r) {
+      const uint32_t kp = kp0 + r;
+      const _Float16* kr = s_kv[r];
+      float4 kv[4];
+#pragma unroll
+      for (uint32_t s = 0; s < 4; ++s) {
+        kv[s] = LoadHalf4(kr + s * 128u + lane * 4u);
+      }
+      const float k0 = (float)kr[kAttnDv + lane * 2u];
+      const float k1 = (float)kr[kAttnDv + lane * 2u + 1u];
+#pragma unroll
+      for (uint32_t t = 0; t < N; ++t) {
+        if (kp > p_tok[t]) continue;
+        float dot = qr[t].x * k0 + qr[t].y * k1;
+#pragma unroll
+        for (uint32_t s = 0; s < 4; ++s) {
+          dot += qv[t][s].x * kv[s].x + qv[t][s].y * kv[s].y +
+                 qv[t][s].z * kv[s].z + qv[t][s].w * kv[s].w;
+        }
+        dot = WarpSum(dot) * scale;
+        const float m_new = fmaxf(m[t], dot);
+        const float alpha = m[t] == -INFINITY ? 0.0f : __expf(m[t] - m_new);
+        const float p = __expf(dot - m_new);
+        d[t] = d[t] * alpha + p;
+        m[t] = m_new;
+#pragma unroll
+        for (uint32_t s = 0; s < 4; ++s) {
+          acc[t][s].x = fmaf(acc[t][s].x, alpha, p * kv[s].x);
+          acc[t][s].y = fmaf(acc[t][s].y, alpha, p * kv[s].y);
+          acc[t][s].z = fmaf(acc[t][s].z, alpha, p * kv[s].z);
+          acc[t][s].w = fmaf(acc[t][s].w, alpha, p * kv[s].w);
+        }
+      }
+    }
+  }
+
+  const uint64_t row_stride = kAttnDv + 2;
+#pragma unroll
+  for (uint32_t t = 0; t < N; ++t) {
+    float* dst =
+        work + (((uint64_t)t * kAttnBatchHeads + h) * kAttnSplits + split) *
+                   row_stride;
+#pragma unroll
+    for (uint32_t s = 0; s < 4; ++s) {
+      *reinterpret_cast<float4*>(dst + s * 128u + lane * 4u) = acc[t][s];
+    }
+    if (lane == 0) {
+      dst[kAttnDv] = m[t];
+      dst[kAttnDv + 1] = d[t];
+    }
+  }
+}
+
 __global__ void MlaCombineKernel(const float* __restrict__ work,
                                  const int32_t* __restrict__ pos,
-                                 float* __restrict__ out, uint32_t heads) {
+                                 float* __restrict__ out, uint32_t heads,
+                                 uint32_t batch_n) {
   const uint32_t h = blockIdx.x;
   const uint32_t t = blockIdx.y;
-  const uint32_t n_keys = (uint32_t)pos[t] + 1;
+  uint32_t n_keys = (uint32_t)pos[t] + 1;
+  if (batch_n > 0) {
+    n_keys = 0;
+    for (uint32_t j = 0; j < batch_n; ++j) {
+      n_keys = max(n_keys, (uint32_t)pos[j] + 1u);
+    }
+  }
   const uint32_t chunks = (n_keys + kAttnChunk - 1) / kAttnChunk;
   const uint32_t splits = min(kAttnSplits, chunks);
   const uint64_t row_stride = kAttnDv + 2;
@@ -1056,13 +1217,43 @@ extern "C" int ling32_mla_attention(const float* q, const uint16_t* cache,
       work_floats < ling32_mla_attention_work(n, heads)) {
     return 1;
   }
-  const dim3 grid_split(kAttnSplits, heads / kAttnHeadsPerBlock, n);
-  MlaSplitKernel<<<grid_split, 32 * kAttnWarps, 0, stream>>>(
-      q, reinterpret_cast<const _Float16*>(cache), ring, pos, scale, work,
-      heads, n);
+  const auto* cache16 = reinterpret_cast<const _Float16*>(cache);
+  uint32_t combine_batch_n = 0;
+  if (heads == kAttnBatchHeads && n >= 1 && n <= 4) {
+    combine_batch_n = n;
+    const dim3 grid_b(kAttnSplits, 1, 1);
+    const uint32_t threads_b = 32 * kAttnBatchHeads;
+    switch (n) {
+      case 1:
+        MlaSplitBatchedKernel<1>
+            <<<grid_b, threads_b, 0, stream>>>(q, cache16, ring, pos, scale,
+                                               work);
+        break;
+      case 2:
+        MlaSplitBatchedKernel<2>
+            <<<grid_b, threads_b, 0, stream>>>(q, cache16, ring, pos, scale,
+                                               work);
+        break;
+      case 3:
+        MlaSplitBatchedKernel<3>
+            <<<grid_b, threads_b, 0, stream>>>(q, cache16, ring, pos, scale,
+                                               work);
+        break;
+      case 4:
+        MlaSplitBatchedKernel<4>
+            <<<grid_b, threads_b, 0, stream>>>(q, cache16, ring, pos, scale,
+                                               work);
+        break;
+    }
+  } else {
+    const dim3 grid_split(kAttnSplits, heads / kAttnHeadsPerBlock, n);
+    MlaSplitKernel<<<grid_split, 32 * kAttnWarps, 0, stream>>>(
+        q, cache16, ring, pos, scale, work, heads, n);
+  }
   if (Status() != 0) return 1;
   const dim3 grid_comb(heads, n);
-  MlaCombineKernel<<<grid_comb, kBlock, 0, stream>>>(work, pos, out, heads);
+  MlaCombineKernel<<<grid_comb, kBlock, 0, stream>>>(work, pos, out, heads,
+                                                     combine_batch_n);
   return Status();
 }
 

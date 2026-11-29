@@ -1060,7 +1060,58 @@ void TestMlaSuite() {
       }
     }
   }
-  Near(Host(d_mo, m_n * m_heads * dv), wmo, 5e-4, "mla_attention split-K");
+  Near(Host(d_mo, m_n * m_heads * dv), wmo, 5e-4, "mla_attention split-K n=4");
+
+  // Also test batched n=1 (plain decode) and n=3 (MTP K=2 verify crossing a
+  // 32-token split boundary: pos = 31, 32, 33).
+  for (const std::vector<int32_t>& sub_pos :
+       std::vector<std::vector<int32_t>>{{1153}, {31, 32, 33}}) {
+    const uint32_t sn = static_cast<uint32_t>(sub_pos.size());
+    auto sq = Random(sn * m_heads * dk, -0.5f, 0.5f);
+    auto* d_sq = Device(sq);
+    auto* d_sp = Device(sub_pos);
+    auto* d_so = DeviceZeros<float>(sn * m_heads * dv);
+    Expect(ling32_mla_attention(d_sq, d_cache, ring, d_sp, scale, d_so, sn,
+                                m_heads, dk, dv, d_work, wf, nullptr) == 0,
+           "mla_attention batched n=" + std::to_string(sn));
+    std::vector<double> wso(sn * m_heads * dv, 0.0);
+    for (uint32_t t = 0; t < sn; ++t) {
+      const uint32_t kv_len = static_cast<uint32_t>(sub_pos[t]) + 1;
+      for (uint32_t h = 0; h < m_heads; ++h) {
+        const std::size_t q_off = (t * m_heads + h) * dk;
+        std::vector<double> scores(kv_len);
+        double smax = -1e300;
+        for (uint32_t j = 0; j < kv_len; ++j) {
+          const std::size_t c_off = static_cast<std::size_t>(j % ring) * dk;
+          double dot = 0.0;
+          for (uint32_t d = 0; d < dk; ++d)
+            dot += static_cast<double>(sq[q_off + d]) *
+                   HalfValue(got_cache[c_off + d]);
+          scores[j] = dot * scale;
+          smax = std::max(smax, scores[j]);
+        }
+        double sum = 0.0;
+        for (uint32_t j = 0; j < kv_len; ++j) {
+          scores[j] = std::exp(scores[j] - smax);
+          sum += scores[j];
+        }
+        const std::size_t o_off = (t * m_heads + h) * dv;
+        for (uint32_t d = 0; d < dv; ++d) {
+          double acc = 0.0;
+          for (uint32_t j = 0; j < kv_len; ++j) {
+            const std::size_t c_off = static_cast<std::size_t>(j % ring) * dk;
+            acc += scores[j] * HalfValue(got_cache[c_off + d]);
+          }
+          wso[o_off + d] = acc / sum;
+        }
+      }
+    }
+    Near(Host(d_so, sn * m_heads * dv), wso, 5e-4,
+         "mla_attention batched n=" + std::to_string(sn));
+    (void)hipFree(d_sq);
+    (void)hipFree(d_sp);
+    (void)hipFree(d_so);
+  }
 
   (void)hipFree(d_kva);
   (void)hipFree(d_kvn);

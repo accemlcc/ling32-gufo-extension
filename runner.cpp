@@ -297,7 +297,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
                 .max_in_pass_checkpoints = 0,
             },
         .sampling_defaults = SamplingDefaults(),
-        .scheduling = {.pass_tokens = 4096,
+        .scheduling = {.pass_tokens = Session::kPrefillMax,
                        .max_layer_groups = 1,
                        .max_yield_decode_width = 1},
     };
@@ -455,8 +455,11 @@ class Ling32TextRunner final : public HipTextModelRunner {
   [[nodiscard]] static std::size_t StepTokens(
       const Ling32TextRunnerState& ling, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) {
-    std::size_t consumed =
-        std::min<std::size_t>(max_input_tokens, prompt.size() - offset);
+    // Cap each Prefill() call to one Session::kPrefillMax pass so Gufo's
+    // scheduler observes progress, checks cancellation, and resets its stall
+    // watchdog between 4096-token chunks on long uncached prefills.
+    std::size_t consumed = std::min<std::size_t>(
+        {max_input_tokens, prompt.size() - offset, Session::kPrefillMax});
     if (const auto& images = ling.images()) {
       for (const auto& span : images->Spans()) {
         const std::size_t end = offset + consumed;

@@ -201,6 +201,7 @@ class ImageInputs {
 
 class Session {
  public:
+  static constexpr std::uint32_t kPrefillMax = 4096;
   static constexpr std::uint32_t kVerifyMax = 8;
 
   ~Session();

@@ -21,7 +21,7 @@ namespace gufo::models::ling32_air {
 namespace {
 
 constexpr std::uint32_t kDecodeMax = LING32_GEMV_MAX_TOKENS;  // 16
-constexpr std::uint32_t kPrefillMax = 4096;
+constexpr std::uint32_t kPrefillMax = Session::kPrefillMax;
 constexpr std::uint32_t kMlaPrefillStripKv = 4096;
 constexpr std::uint32_t kMtpSubChunk = 512;
 constexpr std::uint32_t kMlaAttnSlice = 32;

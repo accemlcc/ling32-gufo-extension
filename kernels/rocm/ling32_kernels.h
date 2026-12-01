@@ -265,6 +265,9 @@ int ling32_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
 int ling32_mla_build_kvb_f16(const void* wk_b_q8, const void* wv_b_q8,
                              uint16_t* wk_b_f16, uint16_t* wv_b_f16,
                              hipStream_t stream);
+int ling32_mla_build_kvb_f16_typed(int wk_type, const void* wk_b, int wv_type,
+                                   const void* wv_b, uint16_t* wk_b_f16,
+                                   uint16_t* wv_b_f16, hipStream_t stream);
 int ling32_mla_pack_k16(const uint16_t* kn16, const uint16_t* cache,
                         uint32_t kv_start, uint32_t kv_rows, uint16_t* k16,
                         hipStream_t stream);

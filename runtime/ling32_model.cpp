@@ -440,14 +440,19 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
   }
 
   // Build FP16 wk_b (transposed per head) and wv_b for non-absorbed Flash-MLA
-  // prefill (7 MLA layers * 2 * 4 MiB = 56 MiB).
+  // prefill (7 MLA layers + optional MTP layer blk.42 = up to 64 MiB).
   const std::size_t kvb_bytes =
       static_cast<std::size_t>(cfg.n_head) * cfg.qk_nope_head_dim *
       cfg.kv_lora_rank * sizeof(std::uint16_t);
-  for (auto& L : model->layers_) {
-    if (L.is_kda || L.wk_b.type != LING32_TYPE_Q8_0 ||
-        L.wv_b.type != LING32_TYPE_Q8_0) {
-      continue;
+  auto kvb_type_supported = [](int t) {
+    return t == LING32_TYPE_Q8_0 || t == LING32_TYPE_Q4_0 ||
+           t == LING32_TYPE_F16 || t == LING32_TYPE_BF16 ||
+           t == LING32_TYPE_F32;
+  };
+  auto build_kvb = [&](LayerWeights& L) -> bool {
+    if (L.is_kda || !kvb_type_supported(L.wk_b.type) ||
+        !kvb_type_supported(L.wv_b.type)) {
+      return true;
     }
     void* wk16 = nullptr;
     void* wv16 = nullptr;
@@ -456,20 +461,28 @@ std::unique_ptr<Model> Model::Load(const std::filesystem::path& gguf_path,
       if (wk16) (void)hipFree(wk16);
       if (wv16) (void)hipFree(wv16);
       if (error) *error = "ling32air: hipMalloc failed for Flash-MLA wk/wv F16";
-      return nullptr;
+      return false;
     }
     model->owned_allocs_.push_back(wk16);
     model->owned_allocs_.push_back(wv16);
-    if (ling32_mla_build_kvb_f16(L.wk_b.ptr, L.wv_b.ptr,
-                                 static_cast<std::uint16_t*>(wk16),
-                                 static_cast<std::uint16_t*>(wv16),
-                                 nullptr) != 0) {
-      if (error) *error = "ling32air: ling32_mla_build_kvb_f16 failed";
-      return nullptr;
+    if (ling32_mla_build_kvb_f16_typed(L.wk_b.type, L.wk_b.ptr, L.wv_b.type,
+                                       L.wv_b.ptr,
+                                       static_cast<std::uint16_t*>(wk16),
+                                       static_cast<std::uint16_t*>(wv16),
+                                       nullptr) != 0) {
+      if (error) *error = "ling32air: ling32_mla_build_kvb_f16_typed failed";
+      return false;
     }
     L.wk_b_f16 = {wk16, LING32_TYPE_F16, kvb_bytes};
     L.wv_b_f16 = {wv16, LING32_TYPE_F16, kvb_bytes};
     total_bytes += 2 * kvb_bytes;
+    return true;
+  };
+  for (auto& L : model->layers_) {
+    if (!build_kvb(L)) return nullptr;
+  }
+  if (model->has_mtp_ && !build_kvb(model->mtp_layer_)) {
+    return nullptr;
   }
   if (hipDeviceSynchronize() != hipSuccess) {
     if (error) *error = "ling32air: Flash-MLA wk/wv sync failed";

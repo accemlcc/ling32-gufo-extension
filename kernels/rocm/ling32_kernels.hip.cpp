@@ -1259,29 +1259,60 @@ extern "C" int ling32_mla_attention(const float* q, const uint16_t* cache,
 
 namespace {
 
-// Dequantize wk_b [32][512][128] Q8_0 transposed per head -> wk_b_f16 [4096][512]
-// and wv_b [32][128][512] Q8_0 -> wv_b_f16 [4096][512].
-__global__ void MlaBuildKvbF16Kernel(const BlockQ8_0* __restrict__ wk_b,
-                                     const BlockQ8_0* __restrict__ wv_b,
+__device__ __forceinline__ float ReadKvbElem(int type, const void* base,
+                                             uint64_t row_idx, uint32_t col_idx,
+                                             uint32_t row_len) {
+  if (type == LING32_TYPE_Q8_0) {
+    const BlockQ8_0& blk =
+        static_cast<const BlockQ8_0*>(base)[row_idx * (row_len >> 5u) +
+                                            (col_idx >> 5u)];
+    return __half2float(blk.d) * static_cast<float>(blk.qs[col_idx & 31u]);
+  }
+  if (type == LING32_TYPE_Q4_0) {
+    const BlockQ4_0& blk =
+        static_cast<const BlockQ4_0*>(base)[row_idx * (row_len >> 5u) +
+                                            (col_idx >> 5u)];
+    const uint32_t sub = col_idx & 31u;
+    const uint8_t byte = blk.qs[sub & 15u];
+    const int q =
+        (sub < 16u) ? static_cast<int>(byte & 0x0Fu) : static_cast<int>(byte >> 4u);
+    return __half2float(blk.d) * static_cast<float>(q - 8);
+  }
+  if (type == LING32_TYPE_F16) {
+    return __half2float(
+        static_cast<const __half*>(base)[row_idx * row_len + col_idx]);
+  }
+  if (type == LING32_TYPE_BF16) {
+    const uint32_t u = static_cast<uint32_t>(
+                           static_cast<const uint16_t*>(base)[row_idx * row_len +
+                                                              col_idx])
+                       << 16u;
+    return __builtin_bit_cast(float, u);
+  }
+  return static_cast<const float*>(base)[row_idx * row_len + col_idx];
+}
+
+// Dequantize wk_b [32][512][128] transposed per head -> wk_b_f16 [4096][512]
+// and wv_b [32][128][512] -> wv_b_f16 [4096][512] for Q8_0/Q4_0/F16/BF16/F32.
+__global__ void MlaBuildKvbF16Kernel(int wk_type,
+                                     const void* __restrict__ wk_b,
+                                     int wv_type,
+                                     const void* __restrict__ wv_b,
                                      _Float16* __restrict__ wk_f16,
                                      _Float16* __restrict__ wv_f16) {
   const uint64_t total = 32ull * 128ull * 512ull;
   for (uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
        idx < total; idx += (uint64_t)gridDim.x * blockDim.x) {
-    const uint32_t r = static_cast<uint32_t>(idx & 511u);         // kv_lora 0..511
-    const uint32_t hd = static_cast<uint32_t>(idx >> 9u);         // 0..4095
-    const uint32_t h = hd >> 7u;                                  // 0..31
-    const uint32_t d = hd & 127u;                                 // 0..127
-    // wk_b[h][r][d]: 4 blocks of 32 along d
-    const uint64_t kb_idx = ((uint64_t)h * 512u + r) * 4u + (d >> 5u);
-    const BlockQ8_0& kb = wk_b[kb_idx];
-    wk_f16[idx] = static_cast<_Float16>(__half2float(kb.d) *
-                                        static_cast<float>(kb.qs[d & 31u]));
-    // wv_b[h][d][r]: 16 blocks of 32 along r
-    const uint64_t vb_idx = (uint64_t)hd * 16u + (r >> 5u);
-    const BlockQ8_0& vb = wv_b[vb_idx];
-    wv_f16[idx] = static_cast<_Float16>(__half2float(vb.d) *
-                                        static_cast<float>(vb.qs[r & 31u]));
+    const uint32_t r = static_cast<uint32_t>(idx & 511u);  // kv_lora 0..511
+    const uint32_t hd = static_cast<uint32_t>(idx >> 9u);  // 0..4095
+    const uint32_t h = hd >> 7u;                           // 0..31
+    const uint32_t d = hd & 127u;                          // 0..127
+    // wk_b[h][r][d] (row_len = 128)
+    wk_f16[idx] = static_cast<_Float16>(
+        ReadKvbElem(wk_type, wk_b, (uint64_t)h * 512u + r, d, 128u));
+    // wv_b[h][d][r] (row_len = 512)
+    wv_f16[idx] =
+        static_cast<_Float16>(ReadKvbElem(wv_type, wv_b, hd, r, 512u));
   }
 }
 
@@ -1518,20 +1549,34 @@ __launch_bounds__(128) __global__
 
 }  // namespace
 
+extern "C" int ling32_mla_build_kvb_f16_typed(int wk_type, const void* wk_b,
+                                              int wv_type, const void* wv_b,
+                                              uint16_t* wk_b_f16,
+                                              uint16_t* wv_b_f16,
+                                              hipStream_t stream) {
+  auto supported = [](int t) {
+    return t == LING32_TYPE_Q8_0 || t == LING32_TYPE_Q4_0 ||
+           t == LING32_TYPE_F16 || t == LING32_TYPE_BF16 ||
+           t == LING32_TYPE_F32;
+  };
+  if (!supported(wk_type) || !supported(wv_type)) return 1;
+  constexpr uint64_t kTotal = 32ull * 128ull * 512ull;
+  const uint32_t blocks = static_cast<uint32_t>(
+      std::min<uint64_t>((kTotal + kBlock - 1) / kBlock, 65535));
+  MlaBuildKvbF16Kernel<<<blocks, kBlock, 0, stream>>>(
+      wk_type, wk_b, wv_type, wv_b, reinterpret_cast<_Float16*>(wk_b_f16),
+      reinterpret_cast<_Float16*>(wv_b_f16));
+  return Status();
+}
+
 extern "C" int ling32_mla_build_kvb_f16(const void* wk_b_q8,
                                         const void* wv_b_q8,
                                         uint16_t* wk_b_f16,
                                         uint16_t* wv_b_f16,
                                         hipStream_t stream) {
-  constexpr uint64_t kTotal = 32ull * 128ull * 512ull;
-  const uint32_t blocks = static_cast<uint32_t>(
-      std::min<uint64_t>((kTotal + kBlock - 1) / kBlock, 65535));
-  MlaBuildKvbF16Kernel<<<blocks, kBlock, 0, stream>>>(
-      static_cast<const BlockQ8_0*>(wk_b_q8),
-      static_cast<const BlockQ8_0*>(wv_b_q8),
-      reinterpret_cast<_Float16*>(wk_b_f16),
-      reinterpret_cast<_Float16*>(wv_b_f16));
-  return Status();
+  return ling32_mla_build_kvb_f16_typed(LING32_TYPE_Q8_0, wk_b_q8,
+                                        LING32_TYPE_Q8_0, wv_b_q8, wk_b_f16,
+                                        wv_b_f16, stream);
 }
 
 extern "C" int ling32_mla_pack_k16(const uint16_t* kn16, const uint16_t* cache,

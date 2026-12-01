@@ -363,7 +363,6 @@ class Session {
   // MTP & Verify scratch buffers
   float* d_h_nextn_ = nullptr;      // [kPrefillMax][2560]
   float* d_h_shift_ = nullptr;      // [kPrefillMax][2560]
-  float* d_mtp_eh_ = nullptr;       // [kPrefillMax][5120]
   float* d_mtp_h_tmp_ = nullptr;    // [2560]
   std::int32_t* d_argmax_ = nullptr;  // [kVerifyMax]
   float* d_verify_logits_ = nullptr;  // [kVerifyMax][n_vocab]

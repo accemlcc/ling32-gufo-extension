@@ -57,6 +57,14 @@ struct ImagePrompt {
                                              std::uint32_t max_context,
                                              ImageCache* cache = nullptr);
 
+/// The token count of PrepareImagePrompt's expansion, also beyond any context
+/// limit. Keeps no prepared image: each one is released, or left to `cache`,
+/// before the next one is read, so a request with many images does not hold
+/// them all at once.
+[[nodiscard]] std::size_t CountImagePromptTokens(
+    const Tokenizer& tokenizer, const ext::ChatRequest& request,
+    ImageCache* cache = nullptr);
+
 }  // namespace gufo::models::ling32_air
 
 #endif  // LING32AIR_VISION_PROMPT_HPP_

@@ -413,10 +413,11 @@ class Ling32TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
     if (HasImages(request)) {
-      // Counting reports a prompt longer than the context too; generation
-      // rejects it.
-      return PrepareImages(request, std::numeric_limits<std::uint32_t>::max())
-          ->tokens.size();
+      // Counting reports a prompt longer than the context too (generation
+      // rejects it) and holds no prepared image beyond the bounded cache.
+      RequireVision();
+      return CountImagePromptTokens(model_->tokenizer(), request,
+                                    &image_cache_);
     }
     return TextModelRunner::CountPromptTokens(request);
   }
@@ -692,20 +693,19 @@ class Ling32TextRunner final : public HipTextModelRunner {
         request.messages, [](const auto& m) { return !m.images.empty(); });
   }
 
-  [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
-      const ChatRequest& request) const {
-    return PrepareImages(request, max_context_);
-  }
-
-  [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
-      const ChatRequest& request, std::uint32_t token_limit) const {
+  void RequireVision() const {
     if (!vision_) {
       throw std::invalid_argument(
           "Ling-3.2-air vision requires an mmproj GGUF (--mmproj)");
     }
+  }
+
+  [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
+      const ChatRequest& request) const {
+    RequireVision();
     return std::make_shared<ImagePrompt>(
         PrepareImagePrompt(model_->tokenizer(), request, vision_->Identity(),
-                           token_limit, &image_cache_));
+                           max_context_, &image_cache_));
   }
 
   std::shared_ptr<Model> model_;

@@ -56,10 +56,12 @@ Measured on `bartowski/Ling-3.2-air-GGUF:Q4_K_M` against mainline `llama.cpp`
 | `chat_math` (33 tok) | `126.7 pp` / `34.8 tg` | `262.1 pp` / `37.1 tg` | `207.6 pp` / **`50.3 tg`** (83% acc) |
 | `long_repeat` (638 tok) | `530.7 pp` / `33.9 tg` | `1,246 pp` / `36.6 tg` | **`1,217.6 pp`** / **`47.9 tg`** (67% acc) |
 
-Live `gufo serve llm --speculative mtp` serving metrics:
+Live `gufo serve llm --speculative mtp` serving metrics (including 1×-KV batched split-K MLA verify `N=1..4` and FP16 WMMA Flash-MLA prefill on MTP `blk.42`):
 
-- Multi-turn text chat (232/256 cached prefix tokens via KDA+MLA+MTP component cache): **`53.1 tok/s`** HTTP decode, **5.4 ms** snapshot capture.
+- Short-context text chat (232/256 cached prefix tokens via KDA+MLA+MTP component cache): **`53.1 tok/s`** HTTP decode, **5.4 ms** snapshot capture.
 - Multimodal vision chat (384×256 PNG via `mmproj-Ling-3.2-air-f16.gguf`, 96 image tokens + 3D M-RoPE + MTP): **`61.0 tok/s`** HTTP decode (`19.3 ms` mean inter-token latency), followed by **156/185 cached prefix tokens** on turn 2 (`ImageCache` + `rope_offset` persistence).
+- Long-context prefill with MTP enabled (`bartowski Q4_K_M`, `fastattn-q6q6`): **`1,315 tok/s`** at 17.6K (with 960×1280 JPEG vision input), **`943 tok/s`** over 0→59K, **`471 tok/s`** over 59K→119K, **`330 tok/s`** over 119K→160K (`511 tok/s` overall 0→160K), chunked in 4096-token steps.
+- Long-context MTP decode (`K=2`): **`27–32 tok/s`** at 53K–63K, **`19.6–22.2 tok/s`** at 125K–132K, and **`16.7 tok/s`** at **188K** context (`62.6%` MTP draft acceptance, zero repetition loops).
 
 ### Optional decode speedup: dense-tensor requant ([`ling32-fastattn-requant`](https://github.com/accemlcc/ling32-fastattn-requant))
 
@@ -71,7 +73,24 @@ In `bartowski/Ling-3.2-air-GGUF:Q4_K_M`, the 350 trunk dense projections (`attn_
 | **`q5q6`** *(balanced)* | **`39.9`** / `38.9 tok/s` *(+12%)* | `1,850 tok/s` | **`62.7`** / **`49.3 tok/s`** | **`0.0395`** (`93.9%` Top-1) |
 | **`q4q6`** *(max plain speed)* | **`43.1`** / **`42.0 tok/s`** *(+21%)* | `1,879 tok/s` | `61.7` / `45.1 tok/s` | **`0.0683`** (`91.8%` Top-1) |
 
-## Build & Serve
+## Install & Serve
+
+### Option A: Install as a Gufo module (recommended)
+
+Requires Gufo on Linux x86-64 (`gfx1151`, extension API `>= 0.3.29`, tested through Gufo `f816a9bf` / API `0.3.64`) with the Gufo SDK toolchain:
+
+```sh
+# From the Gufo extension registry (once listed):
+gufo extension install ling32air
+
+# Or directly from a pinned commit:
+gufo extension install https://github.com/accemlcc/ling32-gufo-extension@<commit>
+
+# Verify module registration
+gufo diagnose --section extensions
+```
+
+### Option B: Compile into a Gufo source build
 
 From a Gufo checkout at the revision pinned in `flake.nix` (inside `nix develop`):
 
@@ -103,6 +122,20 @@ cmake --preset gpu-test -B build/ling32 \
 cmake --build build/ling32 --target ling32air_tests ling32air_probes -j
 ctest --test-dir build/ling32 -R '^ling32air\.' --output-on-failure
 ```
+
+## Platforms, Limits & Maintenance
+
+- **Maintainer:** `@accemlcc`
+- **Supported platforms:** Linux x86-64 with AMD Strix Halo (`gfx1151`, ROCm 10.1). Windows module builds are not yet supported.
+- **Supported Gufo revisions:** Extension API `>= 0.3.29` (verified on Gufo `71440da3` / API `0.3.29` and `f816a9bf` / API `0.3.64` via `gufo extension install`).
+- **Known limits:**
+  - Multi-session decode uses serial execution (`kSerial`, width 1); prefix cache retention and continuation work across sessions.
+  - Vision sidecar (`--mmproj`) expects the FP16 `ling3vl` projector (`mmproj-Ling-3.2-air-f16.gguf`).
+- **Licenses:**
+  - Extension source code: MIT ([LICENSE](LICENSE)); adapted Gufo helper notices in [LICENSES/gufo.txt](LICENSES/gufo.txt) and [UPSTREAM.md](UPSTREAM.md).
+  - Model weights: [`inclusionAI/Ling-3.2-air`](https://huggingface.co/inclusionAI/Ling-3.2-air) is released under the **MIT** license. Weights are not bundled; obtain GGUFs from [`bartowski/Ling-3.2-air-GGUF`](https://huggingface.co/bartowski/Ling-3.2-air-GGUF) or [`Xylolabs/Ling-3.2-air-GGUF`](https://huggingface.co/Xylolabs/Ling-3.2-air-GGUF).
+- **Release history:**
+  - `0.1.0`: Initial release — full `bailingmoe3` text + `ling3vl` vision runtime on `gfx1151`, interleaved M-RoPE (`ggml-org/llama.cpp#33079`), FP16 WMMA Flash-MLA prefill across all 7 MLA + MTP `blk.42` layers, fused DPP KDA, GPU-planned MoE, 1×-KV batched split-K MLA verify (`N=1..4`), 4096-token chunked prefill, and KDA+MLA+MTP+Vision component cache continuation.
 
 ## Acknowledgments
 

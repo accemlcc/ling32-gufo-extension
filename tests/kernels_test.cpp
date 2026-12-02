@@ -1113,6 +1113,53 @@ void TestMlaSuite() {
     (void)hipFree(d_so);
   }
 
+  // Verify typed Flash-MLA kv_b FP16 packing for Q4_0 (MTP blk.42 layout).
+  {
+    constexpr std::size_t kTotal = 32ull * 128ull * 512ull;
+    constexpr std::size_t kBlocks = kTotal / 32ull;
+    auto wk_q4 = RandomQ4_0(kBlocks);
+    auto wv_q4 = RandomQ4_0(kBlocks);
+    auto* d_wk_q4 = Device(wk_q4);
+    auto* d_wv_q4 = Device(wv_q4);
+    auto* d_wk_f16 = DeviceZeros<uint16_t>(kTotal);
+    auto* d_wv_f16 = DeviceZeros<uint16_t>(kTotal);
+    Expect(ling32_mla_build_kvb_f16_typed(LING32_TYPE_Q4_0, d_wk_q4,
+                                          LING32_TYPE_Q4_0, d_wv_q4, d_wk_f16,
+                                          d_wv_f16, nullptr) == 0,
+           "mla_build_kvb_f16_typed Q4_0");
+    auto got_wk = Host(d_wk_f16, kTotal);
+    auto got_wv = Host(d_wv_f16, kTotal);
+    auto q4_at = [](const std::vector<BlockQ4_0>& blocks, uint64_t row_idx,
+                    uint32_t col_idx, uint32_t row_len) -> double {
+      const BlockQ4_0& blk = blocks[row_idx * (row_len / 32u) + (col_idx / 32u)];
+      const uint32_t sub = col_idx & 31u;
+      const uint8_t byte = blk.qs[sub & 15u];
+      const int q = (sub < 16u) ? (byte & 0x0F) : (byte >> 4);
+      return HalfValue(blk.d) * static_cast<double>(q - 8);
+    };
+    double max_k_err = 0.0;
+    double max_v_err = 0.0;
+    for (uint32_t h = 0; h < 32; ++h) {
+      for (uint32_t d = 0; d < 128; ++d) {
+        for (uint32_t r = 0; r < 512; r += 17) {
+          const uint64_t idx = (static_cast<uint64_t>(h) * 128u + d) * 512u + r;
+          const double wk_ref = q4_at(wk_q4, static_cast<uint64_t>(h) * 512u + r,
+                                      d, 128u);
+          const double wv_ref =
+              q4_at(wv_q4, static_cast<uint64_t>(h) * 128u + d, r, 512u);
+          max_k_err = std::max(max_k_err, std::abs(HalfValue(got_wk[idx]) - wk_ref));
+          max_v_err = std::max(max_v_err, std::abs(HalfValue(got_wv[idx]) - wv_ref));
+        }
+      }
+    }
+    Expect(max_k_err < 1e-2 && max_v_err < 1e-2,
+           "mla_build_kvb_f16_typed Q4_0 mismatch");
+    (void)hipFree(d_wk_q4);
+    (void)hipFree(d_wv_q4);
+    (void)hipFree(d_wk_f16);
+    (void)hipFree(d_wv_f16);
+  }
+
   (void)hipFree(d_kva);
   (void)hipFree(d_kvn);
   (void)hipFree(d_cache);

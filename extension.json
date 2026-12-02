@@ -101,6 +101,7 @@
     }
   },
   "licenses": [
-    "LICENSE"
+    "LICENSE",
+    "LICENSES/gufo.txt"
   ]
 }

@@ -25,6 +25,8 @@ constexpr std::uint32_t kPrefillMax = Session::kPrefillMax;
 constexpr std::uint32_t kMlaPrefillStripKv = 4096;
 constexpr std::uint32_t kMtpSubChunk = 512;
 constexpr std::uint32_t kMlaAttnSlice = 32;
+constexpr std::uint32_t kMlaAbsorbedPrefillMax = 48;
+constexpr std::uint32_t kMlaAbsorbedWmmaMinKv = 512;
 
 template<typename T>
 bool AllocBuf(T** ptr, std::size_t count, std::vector<void*>* owned,
@@ -323,8 +325,9 @@ std::unique_ptr<Session> Session::Create(const Model& model,
   const bool mtp_flash = s->enable_mtp_ &&
                          model.mtp_layer().wk_b_f16.ptr != nullptr &&
                          model.mtp_layer().wv_b_f16.ptr != nullptr;
-  const std::size_t absorbed_n =
-      (s->enable_mtp_ && !mtp_flash) ? kMtpSubChunk : kDecodeMax;
+  const std::size_t absorbed_n = std::max<std::size_t>(
+      kMlaAbsorbedPrefillMax,
+      (s->enable_mtp_ && !mtp_flash) ? kMtpSubChunk : kDecodeMax);
   s->mla_work_floats_ = ling32_mla_attention_work(kMlaAttnSlice, cfg.n_head);
 
   s->h_pos_.resize(kPrefillMax);
@@ -621,10 +624,12 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
   if (!enable_mtp_ || tokens.empty()) return true;
   const auto& cfg = model_.config();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
+  const std::uint32_t total_kv = pos_start + n;
   const auto& M = model_.mtp_layer();
   const bool batched = (n > kDecodeMax);
   const bool use_flash_mla =
-      batched && M.wk_b_f16.ptr != nullptr && M.wv_b_f16.ptr != nullptr;
+      batched && M.wk_b_f16.ptr != nullptr && M.wv_b_f16.ptr != nullptr &&
+      (n > kMlaAbsorbedPrefillMax || total_kv <= 4u * n);
   if (!use_flash_mla && n > kMtpSubChunk) {
     for (std::uint32_t off = 0; off < n; off += kMtpSubChunk) {
       const std::uint32_t sn = std::min(kMtpSubChunk, n - off);
@@ -750,7 +755,6 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
       return false;
     }
 
-    const std::uint32_t total_kv = pos_start + n;
     const float one = 1.0f;
     const float zero = 0.0f;
     const int kv_out_dim =
@@ -810,19 +814,43 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
       return false;
     }
 
-    for (std::uint32_t off = 0; off < n; off += kMlaAttnSlice) {
-      const std::uint32_t sn = std::min(kMlaAttnSlice, n - off);
+    const bool use_absorbed_wmma =
+        cfg.n_head == 32u && cfg.mla_dk == 576u && cfg.kv_lora_rank == 512u &&
+        total_kv >= kMlaAbsorbedWmmaMinKv &&
+        static_cast<std::size_t>(n) * cfg.n_head * cfg.mla_dk <=
+            static_cast<std::size_t>(kPrefillMax) * cfg.n_head *
+                cfg.qk_head_dim &&
+        ling32_mla_attention_wmma_work(n, total_kv) <= mla_work_floats_;
+    if (use_absorbed_wmma) {
       if (!CheckKernel(
-              ling32_mla_attention(
-                  d_q_abs_ + static_cast<std::size_t>(off) * cfg.n_head *
-                                 cfg.mla_dk,
-                  mtp_kv_, max_context_, d_pos_ + off, mla_scale,
-                  d_mla_ctx_ + static_cast<std::size_t>(off) * cfg.n_head *
-                                   cfg.kv_lora_rank,
-                  sn, cfg.n_head, cfg.mla_dk, cfg.kv_lora_rank, d_mla_work_,
-                  mla_work_floats_, stream_),
-              "mtp_mla_attention", error)) {
+              ling32_cast_f32_to_f16(
+                  d_q_abs_, d_mla_q16_,
+                  static_cast<std::uint64_t>(n) * cfg.n_head * cfg.mla_dk,
+                  stream_),
+              "mtp_cast_q_abs16", error) ||
+          !CheckKernel(
+              ling32_mla_attention_wmma(
+                  d_mla_q16_, mtp_kv_, max_context_, d_pos_, total_kv,
+                  mla_scale, d_mla_ctx_, n, cfg.n_head, cfg.mla_dk,
+                  cfg.kv_lora_rank, d_mla_work_, mla_work_floats_, stream_),
+              "mtp_mla_attention_wmma", error)) {
         return false;
+      }
+    } else {
+      for (std::uint32_t off = 0; off < n; off += kMlaAttnSlice) {
+        const std::uint32_t sn = std::min(kMlaAttnSlice, n - off);
+        if (!CheckKernel(
+                ling32_mla_attention(
+                    d_q_abs_ + static_cast<std::size_t>(off) * cfg.n_head *
+                                   cfg.mla_dk,
+                    mtp_kv_, max_context_, d_pos_ + off, mla_scale,
+                    d_mla_ctx_ + static_cast<std::size_t>(off) * cfg.n_head *
+                                     cfg.kv_lora_rank,
+                    sn, cfg.n_head, cfg.mla_dk, cfg.kv_lora_rank, d_mla_work_,
+                    mla_work_floats_, stream_),
+                "mtp_mla_attention", error)) {
+          return false;
+        }
       }
     }
 
@@ -1420,7 +1448,11 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
         return false;
       }
 
-      if (batched && L.wk_b_f16.ptr != nullptr && L.wv_b_f16.ptr != nullptr) {
+      const std::uint32_t total_kv = pos_start + n;
+      const bool use_flash_mla =
+          batched && L.wk_b_f16.ptr != nullptr && L.wv_b_f16.ptr != nullptr &&
+          (n > kMlaAbsorbedPrefillMax || total_kv <= 4u * n);
+      if (use_flash_mla) {
         // Non-absorbed causal FP16 WMMA Flash-MLA over 4096-row KV strips.
         if (!CheckKernel(
                 ling32_mrope_neox(d_q_, q_rope_t, rope_hw_ptr, n, cfg.n_head,
@@ -1436,7 +1468,6 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           return false;
         }
 
-        const std::uint32_t total_kv = pos_start + n;
         const float one = 1.0f;
         const float zero = 0.0f;
         const int kv_out_dim =
@@ -1498,19 +1529,43 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
           return false;
         }
 
-        for (std::uint32_t off = 0; off < n; off += kMlaAttnSlice) {
-          const std::uint32_t sn = std::min(kMlaAttnSlice, n - off);
+        const bool use_absorbed_wmma =
+            cfg.n_head == 32u && cfg.mla_dk == 576u &&
+            cfg.kv_lora_rank == 512u && total_kv >= kMlaAbsorbedWmmaMinKv &&
+            static_cast<std::size_t>(n) * cfg.n_head * cfg.mla_dk <=
+                static_cast<std::size_t>(kPrefillMax) * cfg.n_head *
+                    cfg.qk_head_dim &&
+            ling32_mla_attention_wmma_work(n, total_kv) <= mla_work_floats_;
+        if (use_absorbed_wmma) {
           if (!CheckKernel(
-                  ling32_mla_attention(
-                      d_q_abs_ + static_cast<std::size_t>(off) * cfg.n_head *
-                                     cfg.mla_dk,
-                      mla_kv_[midx], max_context_, d_pos_ + off, mla_scale,
-                      d_mla_ctx_ + static_cast<std::size_t>(off) * cfg.n_head *
-                                       cfg.kv_lora_rank,
-                      sn, cfg.n_head, cfg.mla_dk, cfg.kv_lora_rank, d_mla_work_,
-                      mla_work_floats_, stream_),
-                  "mla_attention", error)) {
+                  ling32_cast_f32_to_f16(
+                      d_q_abs_, d_mla_q16_,
+                      static_cast<std::uint64_t>(n) * cfg.n_head * cfg.mla_dk,
+                      stream_),
+                  "mla_cast_q_abs16", error) ||
+              !CheckKernel(
+                  ling32_mla_attention_wmma(
+                      d_mla_q16_, mla_kv_[midx], max_context_, d_pos_, total_kv,
+                      mla_scale, d_mla_ctx_, n, cfg.n_head, cfg.mla_dk,
+                      cfg.kv_lora_rank, d_mla_work_, mla_work_floats_, stream_),
+                  "mla_attention_wmma", error)) {
             return false;
+          }
+        } else {
+          for (std::uint32_t off = 0; off < n; off += kMlaAttnSlice) {
+            const std::uint32_t sn = std::min(kMlaAttnSlice, n - off);
+            if (!CheckKernel(
+                    ling32_mla_attention(
+                        d_q_abs_ + static_cast<std::size_t>(off) * cfg.n_head *
+                                       cfg.mla_dk,
+                        mla_kv_[midx], max_context_, d_pos_ + off, mla_scale,
+                        d_mla_ctx_ + static_cast<std::size_t>(off) *
+                                         cfg.n_head * cfg.kv_lora_rank,
+                        sn, cfg.n_head, cfg.mla_dk, cfg.kv_lora_rank,
+                        d_mla_work_, mla_work_floats_, stream_),
+                    "mla_attention", error)) {
+              return false;
+            }
           }
         }
 

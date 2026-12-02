@@ -1523,7 +1523,7 @@ void TestFlashMlaAndFastKda() {
     Near(got_split, std::vector<double>(got_single.begin(), got_single.end()),
          2e-4, "flash_mla_2strip_vs_1strip");
 
-    // FP64 CPU reference on head 0 and head 31
+    // FP64 CPU reference on head 0, head 15 and head 31
     double max_err = 0.0;
     for (uint32_t h : {0u, 15u, 31u}) {
       for (uint32_t t = 0; t < n; ++t) {
@@ -1565,6 +1565,121 @@ void TestFlashMlaAndFastKda() {
     (void)hipFree(do_split);
     (void)hipFree(dm);
     (void)hipFree(dl);
+  }
+}
+
+void TestAbsorbedMlaWmma() {
+  constexpr uint32_t nh = 32, dk = 576, dv = 512;
+  const float scale = 1.0f / std::sqrt(192.0f);
+
+  auto run_case = [&](uint32_t n, uint32_t ring,
+                      const std::vector<int32_t>& pos,
+                      const std::string& label) {
+    uint32_t max_keys = 0;
+    for (int32_t p : pos) max_keys = std::max<uint32_t>(max_keys, p + 1);
+
+    const auto qf = Random(static_cast<std::size_t>(n) * nh * dk, -0.5f, 0.5f);
+    const auto cf = Random(static_cast<std::size_t>(ring) * dk, -0.5f, 0.5f);
+    std::vector<uint16_t> qh(qf.size()), ch(cf.size());
+    for (std::size_t i = 0; i < qf.size(); ++i) qh[i] = HalfBits(qf[i]);
+    for (std::size_t i = 0; i < cf.size(); ++i) ch[i] = HalfBits(cf[i]);
+
+    auto* d_qh = Device(qh);
+    auto* d_ch = Device(ch);
+    auto* d_pos = Device(pos);
+    auto* d_out = DeviceZeros<float>(static_cast<std::size_t>(n) * nh * dv);
+    const uint64_t work_n = ling32_mla_attention_wmma_work(n, max_keys);
+    auto* d_work = work_n > 0 ? DeviceZeros<float>(work_n) : nullptr;
+    // Poison work buffer with NaN/garbage to prove unused splits are cleared.
+    if (d_work != nullptr) {
+      std::vector<float> poison(work_n, 12345.0f);
+      (void)hipMemcpy(d_work, poison.data(), work_n * sizeof(float),
+                      hipMemcpyHostToDevice);
+    }
+
+    Expect(ling32_mla_attention_wmma(d_qh, d_ch, ring, d_pos, max_keys, scale,
+                                     d_out, n, nh, dk, dv, d_work, work_n,
+                                     nullptr) == 0,
+           "abs_mla_wmma launch " + label);
+    Expect(hipDeviceSynchronize() == hipSuccess, "abs_mla_wmma sync " + label);
+
+    const auto got = Host(d_out, static_cast<std::size_t>(n) * nh * dv);
+
+    // FP64 CPU reference on sampled tokens and heads (full check for n <= 8).
+    std::vector<uint32_t> check_t;
+    if (n <= 8) {
+      for (uint32_t t = 0; t < n; ++t) check_t.push_back(t);
+    } else {
+      check_t = {0u, 1u, 31u, n / 2u, n - 2u, n - 1u};
+    }
+    const std::vector<uint32_t> check_h = {0u, 1u, 15u, 16u, 31u};
+    double worst = 0.0;
+    for (uint32_t t : check_t) {
+      const uint32_t k_lim = static_cast<uint32_t>(pos[t]) + 1u;
+      for (uint32_t h : check_h) {
+        std::vector<double> sc(k_lim);
+        double mx = -1e30;
+        for (uint32_t s = 0; s < k_lim; ++s) {
+          const uint32_t slot = s % ring;
+          double dot = 0.0;
+          for (uint32_t i = 0; i < dk; ++i) {
+            dot += HalfValue(qh[(static_cast<std::size_t>(t) * nh + h) * dk +
+                                i]) *
+                   HalfValue(ch[static_cast<std::size_t>(slot) * dk + i]);
+          }
+          sc[s] = dot * scale;
+          mx = std::max(mx, sc[s]);
+        }
+        double sum = 0.0;
+        for (uint32_t s = 0; s < k_lim; ++s) {
+          sc[s] = std::exp(sc[s] - mx);
+          sum += sc[s];
+        }
+        for (uint32_t i = 0; i < dv; ++i) {
+          double acc = 0.0;
+          for (uint32_t s = 0; s < k_lim; ++s) {
+            const uint32_t slot = s % ring;
+            acc += (sc[s] / sum) *
+                   HalfValue(ch[static_cast<std::size_t>(slot) * dk + i]);
+          }
+          const float g =
+              got[(static_cast<std::size_t>(t) * nh + h) * dv + i];
+          if (!std::isfinite(g)) {
+            Expect(false, "abs_mla_wmma non-finite " + label);
+            break;
+          }
+          worst = std::max(worst, std::fabs(static_cast<double>(g) - acc));
+        }
+      }
+    }
+    if (!(worst < 2e-3)) {
+      std::fprintf(stderr, "FAIL abs_mla_wmma %s: max abs err %.4g\n",
+                   label.c_str(), worst);
+      ++g_failures;
+    }
+
+    (void)hipFree(d_qh);
+    (void)hipFree(d_ch);
+    (void)hipFree(d_pos);
+    (void)hipFree(d_out);
+    if (d_work != nullptr) (void)hipFree(d_work);
+  };
+
+  // n=1 single-split (short context) and multi-split (long + ring wrap).
+  run_case(1, 64, {27}, "n1_short");
+  run_case(1, 256, {543}, "n1_split_ring");
+  // n=2 (kQTiles=4) with staggered causal positions.
+  run_case(2, 512, {210, 415}, "n2_split");
+  // n=3 (MTP verify, kQTiles=6, union shmem) with causal staircase.
+  run_case(3, 512, {413, 414, 415}, "n3_mtp_verify");
+  run_case(3, 512, {12, 13, 14}, "n3_short");
+  // n=5 (odd tail token padding).
+  run_case(5, 512, {199, 200, 201, 202, 203}, "n5_odd_tail");
+  // n=96 (splits==1 direct-out prefill path).
+  {
+    std::vector<int32_t> pos(96);
+    for (uint32_t t = 0; t < 96; ++t) pos[t] = static_cast<int32_t>(300 + t);
+    run_case(96, 512, pos, "n96_direct_prefill");
   }
 }
 
@@ -1620,13 +1735,140 @@ void TestGpuRoutedPlan() {
   (void)hipFree(d_tiles);
 }
 
+void BenchMla217k() {
+  constexpr uint32_t nh = 32, dk = 576, dv = 512;
+  constexpr uint32_t kCtx = 217000;
+  const float scale = 1.0f / std::sqrt(192.0f);
+
+  std::printf("\n=== MLA Benchmark at S=%u (gfx1151, 1 layer -> x8 for 7+1 MLA layers) ===\n",
+              kCtx);
+
+  auto* d_cache = DeviceZeros<uint16_t>(static_cast<std::size_t>(kCtx) * dk);
+  auto* d_qf = DeviceZeros<float>(512ull * nh * dk);
+  auto* d_qh = DeviceZeros<uint16_t>(512ull * nh * dk);
+  auto* d_out = DeviceZeros<float>(512ull * nh * dv);
+  const uint64_t work_max =
+      std::max(ling32_mla_attention_work(32, nh),
+               ling32_mla_attention_wmma_work(3, kCtx));
+  auto* d_work = DeviceZeros<float>(work_max);
+
+  hipEvent_t ev0, ev1;
+  (void)hipEventCreate(&ev0);
+  (void)hipEventCreate(&ev1);
+
+  auto time_ms = [&](auto fn, int warmup, int iters) -> double {
+    for (int i = 0; i < warmup; ++i) fn();
+    (void)hipDeviceSynchronize();
+    (void)hipEventRecord(ev0, nullptr);
+    for (int i = 0; i < iters; ++i) fn();
+    (void)hipEventRecord(ev1, nullptr);
+    (void)hipEventSynchronize(ev1);
+    float ms = 0.0f;
+    (void)hipEventElapsedTime(&ms, ev0, ev1);
+    return static_cast<double>(ms) / iters;
+  };
+
+  for (uint32_t n : {1u, 2u, 3u, 4u}) {
+    std::vector<int32_t> pos(n);
+    for (uint32_t t = 0; t < n; ++t) pos[t] = static_cast<int32_t>(kCtx - n + t);
+    auto* d_pos = Device(pos);
+
+    const double old_ms = time_ms(
+        [&]() {
+          (void)ling32_mla_attention(d_qf, d_cache, kCtx, d_pos, scale, d_out,
+                                     n, nh, dk, dv, d_work, work_max, nullptr);
+        },
+        2, 5);
+    const double new_ms = time_ms(
+        [&]() {
+          (void)ling32_cast_f32_to_f16(d_qf, d_qh,
+                                       static_cast<uint64_t>(n) * nh * dk,
+                                       nullptr);
+          (void)ling32_mla_attention_wmma(d_qh, d_cache, kCtx, d_pos, kCtx,
+                                          scale, d_out, n, nh, dk, dv, d_work,
+                                          work_max, nullptr);
+        },
+        2, 10);
+    std::printf("Decode n=%u: OLD FP32 = %6.2f ms/layer (x7=%5.1f ms) | "
+                "NEW WMMA = %6.2f ms/layer (x7=%5.1f ms) | speedup = %.2fx\n",
+                n, old_ms, old_ms * 7.0, new_ms, new_ms * 7.0,
+                old_ms / new_ms);
+    (void)hipFree(d_pos);
+  }
+
+  for (uint32_t n : {16u, 32u, 64u, 128u, 256u}) {
+    std::vector<int32_t> pos(n);
+    for (uint32_t t = 0; t < n; ++t) pos[t] = static_cast<int32_t>(kCtx - n + t);
+    auto* d_pos = Device(pos);
+    const double new_ms = time_ms(
+        [&]() {
+          (void)ling32_mla_attention_wmma(d_qh, d_cache, kCtx, d_pos, kCtx,
+                                          scale, d_out, n, nh, dk, dv, d_work,
+                                          work_max, nullptr);
+        },
+        1, 3);
+    std::printf("Prefill absorbed WMMA n=%3u @ S=%u: %6.2f ms/layer (x8=%6.1f ms -> %.0f tok/s attn-only)\n",
+                n, kCtx, new_ms, new_ms * 8.0,
+                static_cast<double>(n) / (new_ms * 8.0 / 1000.0));
+    (void)hipFree(d_pos);
+  }
+
+  // Also benchmark Non-Absorbed Flash-MLA prefill kernel (attention-only,
+  // excluding wk_b/wv_b GEMM) over 4096-row KV strips across S=217000.
+  {
+    constexpr uint32_t kStrip = 4096;
+    auto* d_q16_p = DeviceZeros<uint16_t>(4096ull * nh * 192);
+    auto* d_k16_p = DeviceZeros<uint16_t>(static_cast<std::size_t>(kStrip) * nh * 192);
+    auto* d_v16_p = DeviceZeros<uint16_t>(static_cast<std::size_t>(kStrip) * nh * 128);
+    auto* d_o_p = DeviceZeros<float>(4096ull * nh * 128);
+    auto* d_m_p = DeviceZeros<float>(4096ull * nh);
+    auto* d_l_p = DeviceZeros<float>(4096ull * nh);
+    for (uint32_t n : {64u, 256u, 1024u, 2048u, 4096u}) {
+      const uint32_t pos0 = kCtx - n;
+      const double pf_ms = time_ms(
+          [&]() {
+            for (uint32_t kv0 = 0; kv0 < kCtx; kv0 += kStrip) {
+              const uint32_t rows = std::min(kStrip, kCtx - kv0);
+              (void)ling32_mla_prefill_wmma(
+                  d_q16_p, d_k16_p, d_v16_p, d_o_p, d_m_p, d_l_p, n, pos0, kv0,
+                  rows, scale, kv0 > 0 ? 1 : 0, kv0 + rows >= kCtx ? 1 : 0,
+                  nullptr);
+            }
+          },
+          1, 2);
+      std::printf("Prefill non-abs WMMA  n=%4u @ S=%u: %6.2f ms/layer (x8=%6.1f ms -> %.0f tok/s attn-only)\n",
+                  n, kCtx, pf_ms, pf_ms * 8.0,
+                  static_cast<double>(n) / (pf_ms * 8.0 / 1000.0));
+    }
+    (void)hipFree(d_q16_p);
+    (void)hipFree(d_k16_p);
+    (void)hipFree(d_v16_p);
+    (void)hipFree(d_o_p);
+    (void)hipFree(d_m_p);
+    (void)hipFree(d_l_p);
+  }
+
+  (void)hipEventDestroy(ev0);
+  (void)hipEventDestroy(ev1);
+  (void)hipFree(d_cache);
+  (void)hipFree(d_qf);
+  (void)hipFree(d_qh);
+  (void)hipFree(d_out);
+  (void)hipFree(d_work);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   int count = 0;
   if (hipGetDeviceCount(&count) != hipSuccess || count <= 0) {
     std::fprintf(stderr, "No HIP device; skipping.\n");
     return 77;
+  }
+
+  if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {
+    BenchMla217k();
+    return 0;
   }
 
   TestBasicOps();
@@ -1636,6 +1878,7 @@ int main() {
   TestRouteGrouped();
   TestF16WmmaSuite();
   TestFlashMlaAndFastKda();
+  TestAbsorbedMlaWmma();
   TestGpuRoutedPlan();
 
   if (g_failures != 0) {

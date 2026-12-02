@@ -1347,9 +1347,10 @@ using MlaHalf16 =
 using MlaFloat8 = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 
 // Causal FP16 WMMA Flash-MLA prefill kernel (heads=32, d_qk=192, d_v=128).
-// Supports multi-strip KV tiling across arbitrary context lengths via online
-// softmax state (m_state, l_state).
-__launch_bounds__(128) __global__
+// Uses 8 waves (256 threads = 4 wave_q x 2 wave_d) in <32 KB LDS: each wave_d
+// holds half of Q (96 dims = 6 MlaHalf16) and half of O (64 dims = 4 MlaFloat8)
+// completely in VGPRs with zero register spills.
+__launch_bounds__(256) __global__
     void MlaPrefillWmmaKernel(const _Float16* __restrict__ q16,
                               const _Float16* __restrict__ k16,
                               const _Float16* __restrict__ v16,
@@ -1364,7 +1365,10 @@ __launch_bounds__(128) __global__
   constexpr int kKS = 200;
   constexpr int kVS = 40;
   constexpr int kPS = 40;
-  __shared__ __attribute__((aligned(16))) _Float16 Ks[kWK][kKS];
+  __shared__ union {
+    alignas(16) _Float16 Ks[kWK][kKS];
+    alignas(16) float S_red[4][2][16][32];
+  } sh;
   __shared__ __attribute__((aligned(16))) _Float16 Vt[128][kVS];
   __shared__ __attribute__((aligned(16))) _Float16 Ps[4][16][kPS];
 
@@ -1373,31 +1377,35 @@ __launch_bounds__(128) __global__
   const int lane = tid & 31;
   const int col = lane & 15;
   const int half_id = lane >> 4;
+  const int wave_q = wave >> 1;
+  const int wave_d = wave & 1;
   const uint32_t h = blockIdx.y;
   const uint32_t q0 = blockIdx.x * kWQ;
-  const uint32_t wq0 = q0 + wave * 16;
+  const uint32_t wq0 = q0 + static_cast<uint32_t>(wave_q * 16);
 
-  MlaHalf16 qa[12];
+  MlaHalf16 qa[6];
   {
-    const uint32_t t = wq0 + col;
+    const uint32_t t = wq0 + static_cast<uint32_t>(col);
+    const int d_off = wave_d * 96;
 #pragma unroll
-    for (int ks = 0; ks < 12; ++ks) {
+    for (int ks = 0; ks < 6; ++ks) {
       if (t < n) {
         qa[ks] = *reinterpret_cast<const MlaHalf16*>(
-            q16 + ((uint64_t)t * 32u + h) * 192u + ks * 16u);
+            q16 + ((uint64_t)t * 32u + h) * 192u + d_off + ks * 16);
       } else {
         qa[ks] = MlaHalf16{};
       }
     }
   }
 
-  MlaFloat8 o[8];
+  MlaFloat8 o[4];
   float m[8];
   float lsum[8];
+  const int d_base_v = wave_d * 64;
   if (merge_in) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const uint32_t t = wq0 + 2 * i + half_id;
+      const uint32_t t = wq0 + static_cast<uint32_t>(2 * i + half_id);
       if (t < n) {
         m[i] = m_state[(uint64_t)t * 32u + h];
         lsum[i] = (col == 0) ? l_state[(uint64_t)t * 32u + h] : 0.0f;
@@ -1407,17 +1415,19 @@ __launch_bounds__(128) __global__
       }
     }
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt) {
+    for (int dt = 0; dt < 4; ++dt) {
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        const uint32_t t = wq0 + 2 * i + half_id;
-        o[dt][i] = (t < n) ? out[((uint64_t)t * 32u + h) * 128u + dt * 16 + col]
-                           : 0.0f;
+        const uint32_t t = wq0 + static_cast<uint32_t>(2 * i + half_id);
+        o[dt][i] =
+            (t < n) ? out[((uint64_t)t * 32u + h) * 128u + d_base_v + dt * 16 +
+                          col]
+                    : 0.0f;
       }
     }
   } else {
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt) o[dt] = MlaFloat8{};
+    for (int dt = 0; dt < 4; ++dt) o[dt] = MlaFloat8{};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       m[i] = -INFINITY;
@@ -1434,21 +1444,21 @@ __launch_bounds__(128) __global__
 
   for (uint32_t k0 = 0; k0 < key_end; k0 += kWK) {
     __syncthreads();
-    for (int idx = tid; idx < kWK * 24; idx += 128) {
+    for (int idx = tid; idx < kWK * 24; idx += 256) {
       const int r = idx / 24;
       const int c8 = idx % 24;
-      const uint32_t s = k0 + r;
+      const uint32_t s = k0 + static_cast<uint32_t>(r);
       uint4 val = make_uint4(0, 0, 0, 0);
       if (s < key_end) {
         val = *reinterpret_cast<const uint4*>(
             k16 + ((uint64_t)s * 32u + h) * 192u + c8 * 8u);
       }
-      *reinterpret_cast<uint4*>(&Ks[r][c8 * 8]) = val;
+      *reinterpret_cast<uint4*>(&sh.Ks[r][c8 * 8]) = val;
     }
-    for (int idx = tid; idx < kWK * 16; idx += 128) {
-      const int r = idx / 16;
-      const int c8 = idx % 16;
-      const uint32_t s = k0 + r;
+    for (int idx = tid; idx < kWK * 16; idx += 256) {
+      const int r = idx >> 4;
+      const int c8 = idx & 15;
+      const uint32_t s = k0 + static_cast<uint32_t>(r);
       uint4 val = make_uint4(0, 0, 0, 0);
       if (s < key_end) {
         val = *reinterpret_cast<const uint4*>(
@@ -1460,27 +1470,40 @@ __launch_bounds__(128) __global__
     }
     __syncthreads();
 
-    MlaFloat8 sc[2];
+    MlaFloat8 sc0 = MlaFloat8{};
+    MlaFloat8 sc1 = MlaFloat8{};
+    const int d_off = wave_d * 96;
 #pragma unroll
-    for (int kt = 0; kt < 2; ++kt) {
-      MlaFloat8 acc = MlaFloat8{};
-#pragma unroll
-      for (int ks = 0; ks < 12; ++ks) {
-        const MlaHalf16 b =
-            *reinterpret_cast<const MlaHalf16*>(&Ks[kt * 16 + col][ks * 16]);
-        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[ks], b, acc);
-      }
-      sc[kt] = acc;
+    for (int ks = 0; ks < 6; ++ks) {
+      const MlaHalf16 b0 =
+          *reinterpret_cast<const MlaHalf16*>(&sh.Ks[col][d_off + ks * 16]);
+      const MlaHalf16 b1 =
+          *reinterpret_cast<const MlaHalf16*>(&sh.Ks[16 + col][d_off + ks * 16]);
+      sc0 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[ks], b0, sc0);
+      sc1 = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[ks], b1, sc1);
     }
+
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int r = 2 * i + half_id;
+      sh.S_red[wave_q][wave_d][r][col] = sc0[i];
+      sh.S_red[wave_q][wave_d][r][16 + col] = sc1[i];
+    }
+    __syncthreads();
 
     float corr[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      const uint32_t t = wq0 + 2 * i + half_id;
-      float v0 = sc[0][i] * scale;
-      float v1 = sc[1][i] * scale;
-      const uint32_t s0 = k0 + col;
-      const uint32_t s1 = k0 + 16 + col;
+      const int r = 2 * i + half_id;
+      const uint32_t t = wq0 + static_cast<uint32_t>(r);
+      float v0 =
+          (sh.S_red[wave_q][0][r][col] + sh.S_red[wave_q][1][r][col]) * scale;
+      float v1 = (sh.S_red[wave_q][0][r][16 + col] +
+                  sh.S_red[wave_q][1][r][16 + col]) *
+                 scale;
+      const uint32_t s0 = k0 + static_cast<uint32_t>(col);
+      const uint32_t s1 = k0 + 16u + static_cast<uint32_t>(col);
       const bool ok_row = t < n;
       if (!(ok_row && s0 < key_end && (kv_start + s0) <= pos0 + t))
         v0 = -INFINITY;
@@ -1491,17 +1514,20 @@ __launch_bounds__(128) __global__
       for (int off = 8; off > 0; off >>= 1)
         mx = fmaxf(mx, __shfl_xor(mx, off, 16));
       const float mn = fmaxf(m[i], mx);
-      corr[i] =
-          (mn == -INFINITY) ? 1.0f : (m[i] == -INFINITY ? 0.0f : __expf(m[i] - mn));
+      corr[i] = (mn == -INFINITY)
+                    ? 1.0f
+                    : (m[i] == -INFINITY ? 0.0f : __expf(m[i] - mn));
       const float p0 = (v0 == -INFINITY) ? 0.0f : __expf(v0 - mn);
       const float p1 = (v1 == -INFINITY) ? 0.0f : __expf(v1 - mn);
       lsum[i] = lsum[i] * corr[i] + p0 + p1;
       m[i] = mn;
-      Ps[wave][2 * i + half_id][col] = static_cast<_Float16>(p0);
-      Ps[wave][2 * i + half_id][16 + col] = static_cast<_Float16>(p1);
+      if (wave_d == 0) {
+        Ps[wave_q][r][col] = static_cast<_Float16>(p0);
+        Ps[wave_q][r][16 + col] = static_cast<_Float16>(p1);
+      }
     }
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt)
+    for (int dt = 0; dt < 4; ++dt)
 #pragma unroll
       for (int i = 0; i < 8; ++i) o[dt][i] *= corr[i];
     __syncthreads();
@@ -1509,13 +1535,13 @@ __launch_bounds__(128) __global__
     MlaHalf16 pa[2];
 #pragma unroll
     for (int ks = 0; ks < 2; ++ks)
-      pa[ks] = *reinterpret_cast<const MlaHalf16*>(&Ps[wave][col][ks * 16]);
+      pa[ks] = *reinterpret_cast<const MlaHalf16*>(&Ps[wave_q][col][ks * 16]);
 #pragma unroll
-    for (int dt = 0; dt < 8; ++dt) {
+    for (int dt = 0; dt < 4; ++dt) {
 #pragma unroll
       for (int ks = 0; ks < 2; ++ks) {
-        const MlaHalf16 b =
-            *reinterpret_cast<const MlaHalf16*>(&Vt[dt * 16 + col][ks * 16]);
+        const MlaHalf16 b = *reinterpret_cast<const MlaHalf16*>(
+            &Vt[d_base_v + dt * 16 + col][ks * 16]);
         o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[ks], b, o[dt]);
       }
     }
@@ -1526,28 +1552,408 @@ __launch_bounds__(128) __global__
     float l = lsum[i];
 #pragma unroll
     for (int off = 8; off > 0; off >>= 1) l += __shfl_xor(l, off, 16);
-    const uint32_t t = wq0 + 2 * i + half_id;
+    const uint32_t t = wq0 + static_cast<uint32_t>(2 * i + half_id);
     if (t >= n) continue;
     if (normalize_out) {
       const float inv = l > 0.0f ? 1.0f / l : 0.0f;
 #pragma unroll
-      for (int dt = 0; dt < 8; ++dt) {
-        out[((uint64_t)t * 32u + h) * 128u + dt * 16 + col] = o[dt][i] * inv;
+      for (int dt = 0; dt < 4; ++dt) {
+        out[((uint64_t)t * 32u + h) * 128u + d_base_v + dt * 16 + col] =
+            o[dt][i] * inv;
       }
     } else {
-      if (col == 0) {
+      if (wave_d == 0 && col == 0) {
         m_state[(uint64_t)t * 32u + h] = m[i];
         l_state[(uint64_t)t * 32u + h] = l;
       }
 #pragma unroll
-      for (int dt = 0; dt < 8; ++dt) {
-        out[((uint64_t)t * 32u + h) * 128u + dt * 16 + col] = o[dt][i];
+      for (int dt = 0; dt < 4; ++dt) {
+        out[((uint64_t)t * 32u + h) * 128u + d_base_v + dt * 16 + col] =
+            o[dt][i];
       }
     }
   }
 }
 
+// ------------------------------------------------ Absorbed WMMA MLA Attention
+
+constexpr uint32_t kAbsWmmaKvTile = 16;
+constexpr uint32_t kAbsWmmaMinKeysPerSplit = 64;
+
+template <int kQTiles, bool kUnionSRed>
+struct MlaAbsShmem;
+
+template <int kQTiles>
+struct MlaAbsShmem<kQTiles, false> {
+  alignas(16) _Float16 Ks[kAbsWmmaKvTile][584];
+  alignas(16) float S_red[kQTiles][4][16][16];
+};
+
+template <int kQTiles>
+struct MlaAbsShmem<kQTiles, true> {
+  union {
+    alignas(16) _Float16 Ks[kAbsWmmaKvTile][584];
+    alignas(16) float S_red[kQTiles][4][16][16];
+  };
+};
+
+// Split-K FP16 WMMA absorbed MLA attention over binary16 latent cache
+// (heads = 32, dk = 576, dv = 512, causal, no sinks).
+// Block handles kWaveQ * kQPerWave * 16 queries using kWaveQ * 4 waves:
+//   wave_q in [0, kWaveQ), wave_d in [0, 4).
+// Each wave_d handles 144 dims (9 WMMA steps) of Q@K^T and 128 dims (8 WMMA
+// tiles) of P@V, so all 32 heads x tokens share one DRAM pass over cache.
+// For n=3 MTP verify, kWaveQ=3, kQPerWave=2 uses 12 waves (384 threads) so
+// 2 workgroups fit per WGP (all 40 CUs active) while handling all 96 queries
+// in a single DRAM pass!
+template <int kWaveQ, int kQPerWave, bool kCacheQInRegs, bool kUnionSRed>
+__launch_bounds__(kWaveQ * 4 * 32, 1) __global__
+    void MlaAbsorbedWmmaSplitKernel(const _Float16* __restrict__ q16,
+                                    const _Float16* __restrict__ cache,
+                                    uint32_t ring,
+                                    const int32_t* __restrict__ pos,
+                                    float scale, float* __restrict__ out,
+                                    float* __restrict__ work, uint32_t n,
+                                    uint32_t splits) {
+  constexpr int kQTiles = kWaveQ * kQPerWave;
+  static_assert((kQTiles & 1) == 0, "kQTiles must be even (32 heads/token)");
+  constexpr int kThreads = kWaveQ * 4 * 32;
+  constexpr int kWK = kAbsWmmaKvTile;
+  constexpr int kVS = 24;
+  constexpr int kPS = 24;
+
+  __shared__ MlaAbsShmem<kQTiles, kUnionSRed> sh;
+  __shared__ __attribute__((aligned(16))) _Float16 Vt[512][kVS];
+  __shared__ __attribute__((aligned(16))) _Float16 Ps[kQTiles][16][kPS];
+
+  const uint32_t split = blockIdx.x;
+  const uint32_t q_blk = blockIdx.y;
+  const uint32_t q_base = q_blk * (kQTiles * 16u);
+  const uint32_t total_q = n * 32u;
+
+  const int tid = threadIdx.x;
+  const int wave = tid >> 5;
+  const int lane = tid & 31;
+  const int col = lane & 15;
+  const int half_id = lane >> 4;
+  const int wave_q = wave >> 2;
+  const int wave_d = wave & 3;
+
+  // Bound this block's KV scan by the max position of its tokens.
+  const uint32_t t_lo = q_base >> 5u;
+  const uint32_t t_hi = min(n, t_lo + static_cast<uint32_t>(kQTiles >> 1));
+  uint32_t block_max_keys = 0;
+  for (uint32_t t = t_lo; t < t_hi; ++t) {
+    block_max_keys = max(block_max_keys, static_cast<uint32_t>(pos[t]) + 1u);
+  }
+  const uint32_t tiles = (block_max_keys + kWK - 1u) / kWK;
+  const uint32_t t_per = (tiles + splits - 1u) / splits;
+  const uint32_t k_lo = split * t_per * kWK;
+  const uint32_t k_hi = min(block_max_keys, (split + 1u) * t_per * kWK);
+  const bool wraps = (k_hi > ring);
+
+  // Per-qt token metadata and query row pointers.
+  bool tok_ok[kQPerWave];
+  uint32_t p_tok[kQPerWave];
+  const _Float16* q_row_ptr[kQPerWave];
+#pragma unroll
+  for (int qp = 0; qp < kQPerWave; ++qp) {
+    const int qt = wave_q * kQPerWave + qp;
+    const uint32_t tok = (q_base >> 5u) + static_cast<uint32_t>(qt >> 1);
+    tok_ok[qp] = (tok < n);
+    p_tok[qp] = tok_ok[qp] ? static_cast<uint32_t>(pos[tok]) : 0u;
+    const uint32_t q_load_row = q_base + static_cast<uint32_t>(qt * 16 + col);
+    q_row_ptr[qp] =
+        (q_load_row < total_q)
+            ? (q16 + static_cast<uint64_t>(q_load_row) * kAttnDk +
+               static_cast<uint32_t>(wave_d * 144))
+            : nullptr;
+  }
+
+  MlaHalf16 qa_reg[kCacheQInRegs ? 9 : 1];
+  if constexpr (kCacheQInRegs) {
+    static_assert(kQPerWave == 1, "kCacheQInRegs requires kQPerWave == 1");
+#pragma unroll
+    for (int ks = 0; ks < 9; ++ks) {
+      if (q_row_ptr[0] != nullptr) {
+        qa_reg[ks] =
+            *reinterpret_cast<const MlaHalf16*>(q_row_ptr[0] + ks * 16);
+      } else {
+        qa_reg[ks] = MlaHalf16{};
+      }
+    }
+  }
+
+  MlaFloat8 o[kQPerWave][8];
+  float m[kQPerWave][8];
+  float lsum[kQPerWave][8];
+#pragma unroll
+  for (int qp = 0; qp < kQPerWave; ++qp) {
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) o[qp][dt] = MlaFloat8{};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      m[qp][i] = -INFINITY;
+      lsum[qp][i] = 0.0f;
+    }
+  }
+
+  constexpr int kRowU4 = kAttnDk / 8;  // 72 uint4s per 576-half row
+  constexpr int kTotalU4 = kWK * kRowU4;
+
+  for (uint32_t k0 = k_lo; k0 < k_hi; k0 += kWK) {
+    __syncthreads();
+    for (int idx = tid; idx < kTotalU4; idx += kThreads) {
+      const int r = idx / kRowU4;
+      const int c8 = idx - r * kRowU4;
+      const uint32_t kp = k0 + static_cast<uint32_t>(r);
+      uint4 val = make_uint4(0, 0, 0, 0);
+      if (kp < k_hi) {
+        const uint32_t slot = wraps ? (kp % ring) : kp;
+        val = *reinterpret_cast<const uint4*>(
+            cache + static_cast<uint64_t>(slot) * kAttnDk + c8 * 8u);
+      }
+      *reinterpret_cast<uint4*>(&sh.Ks[r][c8 * 8]) = val;
+      if (c8 < 64) {
+        const _Float16* hv = reinterpret_cast<const _Float16*>(&val);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          Vt[c8 * 8 + j][r] = hv[j];
+        }
+      }
+    }
+    __syncthreads();
+
+    // Phase A: S_part = Q @ K^T over wave_d's 144-dim slice (9 WMMAs per qp).
+    MlaFloat8 s_part[kQPerWave];
+#pragma unroll
+    for (int qp = 0; qp < kQPerWave; ++qp) s_part[qp] = MlaFloat8{};
+    const int d_off_k = wave_d * 144;
+#pragma unroll
+    for (int ks = 0; ks < 9; ++ks) {
+      const MlaHalf16 kb =
+          *reinterpret_cast<const MlaHalf16*>(&sh.Ks[col][d_off_k + ks * 16]);
+#pragma unroll
+      for (int qp = 0; qp < kQPerWave; ++qp) {
+        MlaHalf16 qa;
+        if constexpr (kCacheQInRegs) {
+          qa = qa_reg[ks];
+        } else {
+          qa = (q_row_ptr[qp] != nullptr)
+                   ? *reinterpret_cast<const MlaHalf16*>(q_row_ptr[qp] +
+                                                         ks * 16)
+                   : MlaHalf16{};
+        }
+        s_part[qp] =
+            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa, kb, s_part[qp]);
+      }
+    }
+
+    if constexpr (kUnionSRed) {
+      __syncthreads();
+    }
+#pragma unroll
+    for (int qp = 0; qp < kQPerWave; ++qp) {
+      const int qt = wave_q * kQPerWave + qp;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        sh.S_red[qt][wave_d][2 * i + half_id][col] = s_part[qp][i];
+      }
+    }
+    __syncthreads();
+
+    // Phase B: Sum 4 wave_d partials + online softmax + rescale o[qp][0..7].
+    const uint32_t kp = k0 + static_cast<uint32_t>(col);
+#pragma unroll
+    for (int qp = 0; qp < kQPerWave; ++qp) {
+      const int qt = wave_q * kQPerWave + qp;
+      const bool valid_key = tok_ok[qp] && (kp < k_hi) && (kp <= p_tok[qp]);
+      float corr[8];
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int r = 2 * i + half_id;
+        float s = sh.S_red[qt][0][r][col] + sh.S_red[qt][1][r][col] +
+                  sh.S_red[qt][2][r][col] + sh.S_red[qt][3][r][col];
+        s = valid_key ? (s * scale) : -INFINITY;
+        float mx = s;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+          mx = fmaxf(mx, __shfl_xor(mx, off, 16));
+        }
+        const float mn = fmaxf(m[qp][i], mx);
+        corr[i] = (mn == -INFINITY)
+                      ? 1.0f
+                      : (m[qp][i] == -INFINITY ? 0.0f : __expf(m[qp][i] - mn));
+        const float p = (s == -INFINITY) ? 0.0f : __expf(s - mn);
+        lsum[qp][i] = lsum[qp][i] * corr[i] + p;
+        m[qp][i] = mn;
+        if (wave_d == 0) {
+          Ps[qt][r][col] = static_cast<_Float16>(p);
+        }
+      }
+#pragma unroll
+      for (int dt = 0; dt < 8; ++dt) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          o[qp][dt][i] *= corr[i];
+        }
+      }
+    }
+    __syncthreads();
+
+    // Phase C: O += P @ V over wave_d's 128-dim slice (reuses vb across qp).
+    MlaHalf16 pa[kQPerWave];
+#pragma unroll
+    for (int qp = 0; qp < kQPerWave; ++qp) {
+      const int qt = wave_q * kQPerWave + qp;
+      pa[qp] = *reinterpret_cast<const MlaHalf16*>(&Ps[qt][col][0]);
+    }
+    const int d_base_v = wave_d * 128;
+#pragma unroll
+    for (int dt = 0; dt < 8; ++dt) {
+      const MlaHalf16 vb =
+          *reinterpret_cast<const MlaHalf16*>(&Vt[d_base_v + dt * 16 + col][0]);
+#pragma unroll
+      for (int qp = 0; qp < kQPerWave; ++qp) {
+        o[qp][dt] =
+            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[qp], vb, o[qp][dt]);
+      }
+    }
+  }
+
+  // Epilogue: normalize directly to out (splits == 1) or write split partial.
+  const uint32_t d_base_v = static_cast<uint32_t>(wave_d * 128);
+  const uint64_t row_stride = kAttnDv + 2u;
+#pragma unroll
+  for (int qp = 0; qp < kQPerWave; ++qp) {
+    const int qt = wave_q * kQPerWave + qp;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      float l = lsum[qp][i];
+#pragma unroll
+      for (int off = 8; off > 0; off >>= 1) l += __shfl_xor(l, off, 16);
+      const uint32_t q_idx =
+          q_base + static_cast<uint32_t>(qt * 16 + 2 * i + half_id);
+      if (q_idx >= total_q) continue;
+      if (splits == 1u) {
+        const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        float* dst = out + static_cast<uint64_t>(q_idx) * kAttnDv + d_base_v;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+          dst[dt * 16 + col] = o[qp][dt][i] * inv;
+        }
+      } else {
+        float* dst = work + (static_cast<uint64_t>(q_idx) * splits + split) *
+                                row_stride;
+#pragma unroll
+        for (int dt = 0; dt < 8; ++dt) {
+          dst[d_base_v + dt * 16 + col] = o[qp][dt][i];
+        }
+        if (wave_d == 0 && col == 0) {
+          dst[kAttnDv] = m[qp][i];
+          dst[kAttnDv + 1] = l;
+        }
+      }
+    }
+  }
+}
+
+__global__ void MlaAbsorbedCombineKernel(const float* __restrict__ work,
+                                         float* __restrict__ out,
+                                         uint32_t splits) {
+  const uint32_t q_idx = blockIdx.x;
+  const uint64_t row_stride = kAttnDv + 2u;
+  const float* base =
+      work + static_cast<uint64_t>(q_idx) * splits * row_stride;
+
+  float m_all = -INFINITY;
+  for (uint32_t s = 0; s < splits; ++s) {
+    m_all = fmaxf(m_all, base[s * row_stride + kAttnDv]);
+  }
+  float d_all = 0.0f;
+  float w_s[kAttnSplits];
+  for (uint32_t s = 0; s < splits; ++s) {
+    const float ms = base[s * row_stride + kAttnDv];
+    const float ds = base[s * row_stride + kAttnDv + 1u];
+    const float sc = (ms == -INFINITY || ds == 0.0f) ? 0.0f : expf(ms - m_all);
+    w_s[s] = sc;
+    d_all += ds * sc;
+  }
+  const float inv_d = d_all > 0.0f ? 1.0f / d_all : 0.0f;
+  float* dst = out + static_cast<uint64_t>(q_idx) * kAttnDv;
+  for (uint32_t i = threadIdx.x; i < kAttnDv; i += blockDim.x) {
+    float v = 0.0f;
+    for (uint32_t s = 0; s < splits; ++s) {
+      if (w_s[s] != 0.0f) v += base[s * row_stride + i] * w_s[s];
+    }
+    dst[i] = v * inv_d;
+  }
+}
+
+uint32_t AbsorbedWmmaQBlocks(uint32_t n) {
+  if (n == 0) return 0;
+  if (n <= 3) return 1;
+  return (n + 1u) / 2u;
+}
+
+uint32_t AbsorbedWmmaSplits(uint32_t n, uint32_t max_keys) {
+  if (n == 0 || max_keys == 0) return 1;
+  const uint32_t qblocks = AbsorbedWmmaQBlocks(n);
+  if (qblocks >= kAttnSplits) return 1;
+  const uint32_t max_for_cu = std::max<uint32_t>(1u, kAttnSplits / qblocks);
+  const uint32_t max_for_keys =
+      std::max<uint32_t>(1u, (max_keys + kAbsWmmaMinKeysPerSplit - 1u) /
+                                 kAbsWmmaMinKeysPerSplit);
+  return std::min(kAttnSplits, std::min(max_for_cu, max_for_keys));
+}
+
 }  // namespace
+
+extern "C" uint64_t ling32_mla_attention_wmma_work(uint32_t n,
+                                                   uint32_t max_keys) {
+  const uint32_t splits = AbsorbedWmmaSplits(n, max_keys);
+  if (splits <= 1u) return 0;
+  return static_cast<uint64_t>(n) * 32ull * splits * (kAttnDv + 2u);
+}
+
+extern "C" int ling32_mla_attention_wmma(const uint16_t* q16,
+                                         const uint16_t* cache, uint32_t ring,
+                                         const int32_t* pos, uint32_t max_keys,
+                                         float scale, float* out, uint32_t n,
+                                         uint32_t heads, uint32_t dk,
+                                         uint32_t dv, float* work,
+                                         uint64_t work_floats,
+                                         hipStream_t stream) {
+  if (n == 0) return 0;
+  if (heads != 32u || dk != kAttnDk || dv != kAttnDv || ring == 0u) return 1;
+  const uint32_t splits = AbsorbedWmmaSplits(n, max_keys);
+  const uint64_t need = ling32_mla_attention_wmma_work(n, max_keys);
+  if (splits > 1u && (work == nullptr || work_floats < need)) return 1;
+
+  const auto* qh = reinterpret_cast<const _Float16*>(q16);
+  const auto* ch = reinterpret_cast<const _Float16*>(cache);
+  const uint32_t qblocks = AbsorbedWmmaQBlocks(n);
+  const dim3 grid(splits, qblocks, 1);
+
+  if (n == 1u) {
+    MlaAbsorbedWmmaSplitKernel<2, 1, true, false>
+        <<<grid, 2 * 4 * 32, 0, stream>>>(qh, ch, ring, pos, scale, out, work,
+                                          n, splits);
+  } else if (n == 3u) {
+    MlaAbsorbedWmmaSplitKernel<6, 1, false, true>
+        <<<grid, 6 * 4 * 32, 0, stream>>>(qh, ch, ring, pos, scale, out, work,
+                                          n, splits);
+  } else {
+    MlaAbsorbedWmmaSplitKernel<4, 1, false, false>
+        <<<grid, 4 * 4 * 32, 0, stream>>>(qh, ch, ring, pos, scale, out, work,
+                                          n, splits);
+  }
+  if (Status() != 0) return 1;
+  if (splits > 1u) {
+    MlaAbsorbedCombineKernel<<<n * 32u, kBlock, 0, stream>>>(work, out, splits);
+  }
+  return Status();
+}
 
 extern "C" int ling32_mla_build_kvb_f16_typed(int wk_type, const void* wk_b,
                                               int wv_type, const void* wv_b,
@@ -1602,7 +2008,7 @@ extern "C" int ling32_mla_prefill_wmma(const uint16_t* q16, const uint16_t* k16,
                                        int normalize_out, hipStream_t stream) {
   if (n == 0) return 0;
   const dim3 grid((n + 63u) / 64u, 32u);
-  MlaPrefillWmmaKernel<<<grid, 128, 0, stream>>>(
+  MlaPrefillWmmaKernel<<<grid, 256, 0, stream>>>(
       reinterpret_cast<const _Float16*>(q16),
       reinterpret_cast<const _Float16*>(k16),
       reinterpret_cast<const _Float16*>(v16), out, m_state, l_state, n, pos0,

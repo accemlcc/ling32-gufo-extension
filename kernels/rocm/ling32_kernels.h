@@ -251,6 +251,20 @@ int ling32_mla_attention(const float* q, const uint16_t* cache, uint32_t ring,
                          uint32_t n, uint32_t heads, uint32_t dk, uint32_t dv,
                          float* work, uint64_t work_floats, hipStream_t stream);
 
+/* Split-K FP16 WMMA absorbed MLA attention over binary16 latent cache
+ * (heads=32, dk=576, dv=512, causal, no sinks):
+ *   q16 [n][32][576] binary16, cache [ring][576] binary16, out [n][32][512] FP32.
+ * Token t attends to keys 0 .. pos[t]. max_keys >= max_t(pos[t]) + 1 bounds
+ * the KV scan and selects the split-K grid.
+ * work holds at least ling32_mla_attention_wmma_work(n, max_keys) floats. */
+uint64_t ling32_mla_attention_wmma_work(uint32_t n, uint32_t max_keys);
+int ling32_mla_attention_wmma(const uint16_t* q16, const uint16_t* cache,
+                              uint32_t ring, const int32_t* pos,
+                              uint32_t max_keys, float scale, float* out,
+                              uint32_t n, uint32_t heads, uint32_t dk,
+                              uint32_t dv, float* work, uint64_t work_floats,
+                              hipStream_t stream);
+
 /* Non-absorbed WMMA Flash-MLA prefill helpers (heads=32, qk_nope=128,
  * qk_rope=64, qk_head=192, v_head=128, kv_lora=512):
  * 1. Build FP16 wk_b_f16 [32*128][512] (transposed per head from Q8_0

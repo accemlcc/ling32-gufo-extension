@@ -289,7 +289,8 @@ class Ling32TextRunner final : public HipTextModelRunner {
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = true,
+                // Drafts (MTP, prompt lookup) only with --speculative mtp.
+                .multi_token_decode = use_mtp_,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 1,
                 .prefix_reuse = true,
@@ -412,7 +413,10 @@ class Ling32TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
     if (HasImages(request)) {
-      return PrepareImages(request)->tokens.size();
+      // Counting reports a prompt longer than the context too; generation
+      // rejects it.
+      return PrepareImages(request, std::numeric_limits<std::uint32_t>::max())
+          ->tokens.size();
     }
     return TextModelRunner::CountPromptTokens(request);
   }
@@ -690,13 +694,18 @@ class Ling32TextRunner final : public HipTextModelRunner {
 
   [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
       const ChatRequest& request) const {
+    return PrepareImages(request, max_context_);
+  }
+
+  [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
+      const ChatRequest& request, std::uint32_t token_limit) const {
     if (!vision_) {
       throw std::invalid_argument(
           "Ling-3.2-air vision requires an mmproj GGUF (--mmproj)");
     }
-    return std::make_shared<ImagePrompt>(PrepareImagePrompt(
-        model_->tokenizer(), request, vision_->Identity(), max_context_,
-        &image_cache_));
+    return std::make_shared<ImagePrompt>(
+        PrepareImagePrompt(model_->tokenizer(), request, vision_->Identity(),
+                           token_limit, &image_cache_));
   }
 
   std::shared_ptr<Model> model_;

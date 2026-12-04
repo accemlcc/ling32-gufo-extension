@@ -16,3 +16,4 @@ Reference implementations & inspiration (not copied):
 - Mainline `llama.cpp` (`src/models/bailingmoe3.cpp`, `src/models/delta-net-base.cpp`, `tools/mtmd/models/ling3vl.cpp`): correctness oracle on the same GGUF and `mmproj`.
 - `inclusionAI/Ling-3.2-air` (`config.json`, `preprocessor_config.json`, `tokenizer.chat_template`): model hyperparameters, vision preprocessing, and framing specification.
 - [`mikealanni/gufo`](https://github.com/mikealanni/gufo) (`fork-enhancements`): GPU prefill benchmark reference and design inspiration for 4096-token prefill tiling, non-absorbed Flash-MLA, and wave-per-row KDA prefill.
+- [`barrymaiawang-droid/ling-fast`](https://github.com/barrymaiawang-droid/ling-fast) (MIT): design inspiration for KV-only MTP catch-up, short-vocabulary MTP draft head with automatic miss-rate fallback, and adaptive confidence-gated MTP drafting + lookup pause gating.

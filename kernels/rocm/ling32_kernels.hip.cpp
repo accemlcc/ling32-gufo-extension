@@ -170,6 +170,96 @@ __global__ void ArgmaxKernel(const float* __restrict__ logits, uint32_t dim,
   }
 }
 
+__global__ void Top1ProbKernel(const float* __restrict__ logits, uint32_t dim,
+                               int32_t* __restrict__ out_id,
+                               float* __restrict__ out_prob) {
+  __shared__ float s_val[8];
+  __shared__ int32_t s_idx[8];
+  __shared__ float s_max;
+  __shared__ int32_t s_best;
+
+  float best_v = -INFINITY;
+  int32_t best_i = 0;
+  for (uint32_t i = threadIdx.x; i < dim; i += kBlock) {
+    const float v = logits[i];
+    if (v > best_v || (v == best_v && (int32_t)i < best_i)) {
+      best_v = v;
+      best_i = (int32_t)i;
+    }
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    const float ov = __shfl_xor(best_v, off);
+    const int32_t oi = __shfl_xor(best_i, off);
+    if (ov > best_v || (ov == best_v && oi < best_i)) {
+      best_v = ov;
+      best_i = oi;
+    }
+  }
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t warp = threadIdx.x >> 5u;
+  if (lane == 0) {
+    s_val[warp] = best_v;
+    s_idx[warp] = best_i;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float bv = s_val[0];
+    int32_t bi = s_idx[0];
+    for (uint32_t w = 1; w < 8; ++w) {
+      if (s_val[w] > bv || (s_val[w] == bv && s_idx[w] < bi)) {
+        bv = s_val[w];
+        bi = s_idx[w];
+      }
+    }
+    s_max = bv;
+    s_best = bi;
+  }
+  __syncthreads();
+
+  const float max_v = s_max;
+  float sum_exp = 0.0f;
+  for (uint32_t i = threadIdx.x; i < dim; i += kBlock) {
+    sum_exp += expf(logits[i] - max_v);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    sum_exp += __shfl_xor(sum_exp, off);
+  }
+  if (lane == 0) {
+    s_val[warp] = sum_exp;
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float total = 0.0f;
+    for (uint32_t w = 0; w < 8; ++w) total += s_val[w];
+    out_id[0] = s_best;
+    out_prob[0] = (total > 0.0f && isfinite(total)) ? (1.0f / total) : 0.0f;
+  }
+}
+
+__global__ void GatherRowsKernel(const uint8_t* __restrict__ src,
+                                 uint8_t* __restrict__ dst,
+                                 const int32_t* __restrict__ pairs,
+                                 uint64_t row_bytes) {
+  const uint64_t dst_slot = static_cast<uint64_t>(pairs[2u * blockIdx.x]);
+  const uint64_t src_row = static_cast<uint64_t>(pairs[2u * blockIdx.x + 1u]);
+  const uint8_t* s = src + src_row * row_bytes;
+  uint8_t* d = dst + dst_slot * row_bytes;
+  if (((reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d) |
+        row_bytes) &
+       3u) == 0u) {
+    const uint32_t* s32 = reinterpret_cast<const uint32_t*>(s);
+    uint32_t* d32 = reinterpret_cast<uint32_t*>(d);
+    const uint64_t words = row_bytes >> 2;
+    for (uint64_t i = threadIdx.x; i < words; i += kBlock) {
+      d32[i] = s32[i];
+    }
+  } else {
+    for (uint64_t i = threadIdx.x; i < row_bytes; i += kBlock) {
+      d[i] = s[i];
+    }
+  }
+}
+
 // --------------------------------------------------------------- elementwise
 
 __global__ void AddKernel(const float* a, const float* b, float* out,
@@ -1018,6 +1108,24 @@ extern "C" int ling32_argmax(const float* logits, uint32_t rows, uint32_t dim,
                              int32_t* out_ids, hipStream_t stream) {
   if (rows == 0 || dim == 0) return 0;
   ArgmaxKernel<<<rows, kBlock, 0, stream>>>(logits, dim, out_ids);
+  return Status();
+}
+
+extern "C" int ling32_top1_prob(const float* logits, uint32_t dim,
+                                int32_t* out_id, float* out_prob,
+                                hipStream_t stream) {
+  if (dim == 0) return 0;
+  Top1ProbKernel<<<1, kBlock, 0, stream>>>(logits, dim, out_id, out_prob);
+  return Status();
+}
+
+extern "C" int ling32_gather_rows(const void* src, void* dst,
+                                  const int32_t* pairs, uint32_t n_pairs,
+                                  uint64_t row_bytes, hipStream_t stream) {
+  if (n_pairs == 0 || row_bytes == 0) return 0;
+  GatherRowsKernel<<<n_pairs, kBlock, 0, stream>>>(
+      static_cast<const uint8_t*>(src), static_cast<uint8_t*>(dst), pairs,
+      row_bytes);
   return Status();
 }
 

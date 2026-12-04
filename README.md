@@ -56,9 +56,10 @@ Measured on `bartowski/Ling-3.2-air-GGUF:Q4_K_M` against mainline `llama.cpp`
 | `chat_math` (33 tok) | `126.7 pp` / `34.8 tg` | `262.1 pp` / `37.1 tg` | `207.6 pp` / **`50.3 tg`** (83% acc) |
 | `long_repeat` (638 tok) | `530.7 pp` / `33.9 tg` | `1,246 pp` / `36.6 tg` | **`1,217.6 pp`** / **`47.9 tg`** (67% acc) |
 
-Live `gufo serve llm --speculative mtp` serving metrics (including 1×-KV batched split-K MLA verify `N=1..4` and FP16 WMMA Flash-MLA prefill on MTP `blk.42`):
+Live `gufo serve llm --speculative mtp` serving metrics (including 1×-KV batched split-K MLA verify `N=1..4`, FP16 WMMA Flash-MLA prefill, KV-only MTP catch-up, zero-config 32K short-vocab MTP draft head with automatic full-vocab fallback, and adaptive confidence-gated `K=2→3` drafting):
 
 - Short-context text chat (232/256 cached prefix tokens via KDA+MLA+MTP component cache): **`53.1 tok/s`** HTTP decode, **5.4 ms** snapshot capture.
+- Short-context code & tool-calling over live HTTP (`bartowski Q4_K_M`, `fastattn-q6q6`, `mtp_drafts=3` adaptive + 32K short-vocab draft head): **`68.3 tok/s`** Python code HTTP decode (`80.8%` acceptance, `3.00 tok/round`); across 373 sequential `tool-eval-bench` requests (109 scenarios, thinking enabled): **`55.5 tok/s`** median / **`60.3 tok/s`** p90 / **`69.4 tok/s`** peak decode (`58,403 / 85,061` drafts accepted = `68.7%`).
 - Multimodal vision chat (384×256 PNG via `mmproj-Ling-3.2-air-f16.gguf`, 96 image tokens + 3D M-RoPE + MTP): **`61.0 tok/s`** HTTP decode (`19.3 ms` mean inter-token latency), followed by **156/185 cached prefix tokens** on turn 2 (`ImageCache` + `rope_offset` persistence).
 - Long-context prefill with MTP enabled (`bartowski Q4_K_M`, `fastattn-q6q6`): **`1,315 tok/s`** at 17.6K (with 960×1280 JPEG vision input), **`943 tok/s`** over 0→59K, **`471 tok/s`** over 59K→119K, **`330 tok/s`** over 119K→160K (`511 tok/s` overall 0→160K), chunked in 4096-token steps.
 - Long-context MTP decode (`K=2`): **`27–32 tok/s`** at 53K–63K, **`19.6–22.2 tok/s`** at 125K–132K, and **`16.7 tok/s`** at **188K** context (`62.6%` MTP draft acceptance, zero repetition loops).
@@ -110,8 +111,10 @@ cmake --build build/ling32-release --target gufo -j
   --context 32768 --sessions 2 --speculative mtp
 ```
 
-Optional provider flag: `--mtp-drafts <1..7>` (default `2`, tuned for the
-512-expert MoE bandwidth profile).
+Optional provider flag: `--mtp-drafts <1..7>` (default `3`, adaptive `K=2→3`
+with confidence-gated chaining and zero-config 32K short-vocab draft head;
+env overrides `LING32_MTP_KV_ONLY=0`, `LING32_DRAFT_VOCAB=0|<cap>`,
+`LING32_DRAFT_POLICY=fixed|<maxk>,<floor>`).
 
 ## Tests & Probes
 
@@ -142,3 +145,4 @@ ctest --test-dir build/ling32 -R '^ling32air\.' --output-on-failure
 - **[Francesco (`@franzmoca`)](https://github.com/franzmoca)** and [`franzmoca/hy4-gufo-extension`](https://github.com/franzmoca/hy4-gufo-extension) for the exemplary standalone Gufo extension architecture, serving/vision/cache structure, and `gfx1151` GEMV/WMMA kernel foundation (see [UPSTREAM.md](UPSTREAM.md)).
 - **[`@mikealanni`](https://github.com/mikealanni)** and [`mikealanni/gufo`](https://github.com/mikealanni/gufo) (`fork-enhancements`) for the GPU prefill benchmark reference and architectural inspiration around 4096-token tiling, non-absorbed Flash-MLA, and wave-per-row KDA prefill that helped push our prefill from ~838 to >1,920 tok/s.
 - **[`gufo-org/gufo`](https://github.com/gufo-org/gufo)** for the Gufo inference runtime, extension SDK, and `gfx1151` DPP/`permlanex16` patterns.
+- **[`barrymaiawang-droid/ling-fast`](https://github.com/barrymaiawang-droid/ling-fast)** (MIT) for the Strix Halo MTP optimization ideas that inspired our KV-only MTP catch-up, short-vocabulary draft head with automatic language fallback, and adaptive confidence-gated drafting + lookup pause policy.

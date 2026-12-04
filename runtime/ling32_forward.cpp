@@ -27,6 +27,86 @@ constexpr std::uint32_t kMtpSubChunk = 512;
 constexpr std::uint32_t kMlaAttnSlice = 32;
 constexpr std::uint32_t kMlaAbsorbedPrefillMax = 48;
 constexpr std::uint32_t kMlaAbsorbedWmmaMinKv = 512;
+constexpr std::uint32_t kDefaultDraftVocabCap = 32768;
+constexpr float kDraftVocabMissDisable = 0.08f;
+constexpr float kDraftVocabMissEnable = 0.05f;
+
+bool MtpKvOnlyEnabled() noexcept {
+  static const bool enabled = [] {
+    const char* e = std::getenv("LING32_MTP_KV_ONLY");
+    return e == nullptr || e[0] != '0';
+  }();
+  return enabled;
+}
+
+std::uint32_t DraftVocabCapConfig(std::uint32_t n_vocab) noexcept {
+  const char* e = std::getenv("LING32_DRAFT_VOCAB");
+  if (e == nullptr || e[0] == '\0') {
+    return std::min<std::uint32_t>(kDefaultDraftVocabCap, n_vocab);
+  }
+  const int v = std::atoi(e);
+  if (v <= 0) return 0;
+  return std::min<std::uint32_t>(std::max<std::uint32_t>(v, 256u), n_vocab);
+}
+
+std::uint64_t RowBytesForType(int type, std::uint32_t k) noexcept {
+  switch (type) {
+    case LING32_TYPE_Q4_0:
+      return (k % 32u == 0) ? (static_cast<std::uint64_t>(k) / 32u) * 18u : 0;
+    case LING32_TYPE_Q8_0:
+      return (k % 32u == 0) ? (static_cast<std::uint64_t>(k) / 32u) * 34u : 0;
+    case LING32_TYPE_Q4_K:
+      return (k % 256u == 0) ? (static_cast<std::uint64_t>(k) / 256u) * 144u
+                             : 0;
+    case LING32_TYPE_Q5_K:
+      return (k % 256u == 0) ? (static_cast<std::uint64_t>(k) / 256u) * 176u
+                             : 0;
+    case LING32_TYPE_Q6_K:
+      return (k % 256u == 0) ? (static_cast<std::uint64_t>(k) / 256u) * 210u
+                             : 0;
+    case LING32_TYPE_F16:
+    case LING32_TYPE_BF16:
+      return static_cast<std::uint64_t>(k) * 2u;
+    case LING32_TYPE_F32:
+      return static_cast<std::uint64_t>(k) * 4u;
+    default:
+      return 0;
+  }
+}
+
+bool IsAsciiOrLatinToken(std::string_view s) noexcept {
+  if (s.empty()) return false;
+  std::size_t i = 0;
+  while (i < s.size()) {
+    const auto b0 = static_cast<unsigned char>(s[i]);
+    if (b0 < 0x80u) {
+      ++i;
+      continue;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+      const auto b1 = static_cast<unsigned char>(s[i + 1]);
+      if ((b1 & 0xC0u) != 0x80u) return false;
+      const std::uint32_t cp =
+          ((static_cast<std::uint32_t>(b0 & 0x1Fu) << 6) | (b1 & 0x3Fu));
+      if (cp < 0x80u || cp >= 0x0250u) return false;
+      i += 2;
+      continue;
+    }
+    if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+      const auto b1 = static_cast<unsigned char>(s[i + 1]);
+      const auto b2 = static_cast<unsigned char>(s[i + 2]);
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+      const std::uint32_t cp =
+          ((static_cast<std::uint32_t>(b0 & 0x0Fu) << 12) |
+           (static_cast<std::uint32_t>(b1 & 0x3Fu) << 6) | (b2 & 0x3Fu));
+      if (!((cp >= 0x2010u && cp <= 0x2027u) || cp == 0x20ACu)) return false;
+      i += 3;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
 
 template<typename T>
 bool AllocBuf(T** ptr, std::size_t count, std::vector<void*>* owned,
@@ -355,6 +435,7 @@ std::unique_ptr<Session> Session::Create(const Model& model,
         !AllocBuf(&s->d_mtp_h_tmp_, cfg.d_model, &s->owned_allocs_, nullptr,
                   error))) ||
       !AllocBuf(&s->d_argmax_, kVerifyMax, &s->owned_allocs_, nullptr, error) ||
+      !AllocBuf(&s->d_top1_pair_, 1, &s->owned_allocs_, nullptr, error) ||
       !AllocBuf(&s->d_verify_logits_,
                 static_cast<std::size_t>(kVerifyMax) * cfg.n_vocab,
                 &s->owned_allocs_, nullptr, error) ||
@@ -461,8 +542,141 @@ std::unique_ptr<Session> Session::Create(const Model& model,
     return nullptr;
   }
 
+  if (s->enable_mtp_) {
+    if (!s->InitDraftVocab(error)) return nullptr;
+  }
+
   if (!s->Reset(error)) return nullptr;
   return s;
+}
+
+bool Session::InitDraftVocab(std::string* error) {
+  const auto& cfg = model_.config();
+  const std::uint32_t cap = DraftVocabCapConfig(cfg.n_vocab);
+  if (cap == 0 || cap >= cfg.n_vocab) return true;
+  const std::uint64_t row_bytes =
+      RowBytesForType(model_.output().type, cfg.d_model);
+  if (row_bytes == 0 ||
+      row_bytes * static_cast<std::uint64_t>(cfg.n_vocab) !=
+          model_.output().bytes) {
+    return true;
+  }
+  if (!AllocBuf(&d_sv_w_, static_cast<std::size_t>(cap) * row_bytes,
+                &owned_allocs_, nullptr, error) ||
+      !AllocBuf(&d_sv_pairs_, static_cast<std::size_t>(cap) * 2u,
+                &owned_allocs_, nullptr, error)) {
+    return false;
+  }
+
+  sv_cap_ = cap;
+  sv_row_bytes_ = row_bytes;
+  sv_slot_.assign(cfg.n_vocab, -1);
+  sv_ids_.reserve(cap);
+  sv_dirty_.assign(cap, 0);
+  sv_dirty_slots_.reserve(cap);
+  sv_pairs_host_.reserve(static_cast<std::size_t>(cap) * 2u);
+  sv_on_ = true;
+
+  // Build a model-derived seed list (3/4 of cap) directly from the GGUF BPE
+  // vocabulary in merge-rank order: all specials + single-byte tokens first,
+  // then the lowest-ID (highest pretraining frequency) ASCII/Latin tokens.
+  const std::uint32_t seed_limit = (cap * 3u) / 4u;
+  const auto& tok = model_.tokenizer();
+  const std::uint32_t tok_n =
+      std::min<std::uint32_t>(cfg.n_vocab, static_cast<std::uint32_t>(tok.size()));
+  std::vector<std::int32_t> seed;
+  seed.reserve(seed_limit);
+  for (std::uint32_t id = 0; id < tok_n && seed.size() < seed_limit; ++id) {
+    const auto sid = static_cast<std::int32_t>(id);
+    if (tok.IsSpecial(sid) || tok.Decode(sid).size() == 1u) {
+      seed.push_back(sid);
+    }
+  }
+  for (std::uint32_t id = 0; id < tok_n && seed.size() < seed_limit; ++id) {
+    const auto sid = static_cast<std::int32_t>(id);
+    if (tok.IsSpecial(sid)) continue;
+    const std::string piece = tok.Decode(sid);
+    if (piece.size() == 1u) continue;
+    if (IsAsciiOrLatinToken(piece)) {
+      seed.push_back(sid);
+    }
+  }
+  AddDraftVocabTokens(seed, /*generated=*/false);
+  sv_seed_count_ = static_cast<std::uint32_t>(sv_ids_.size());
+  return true;
+}
+
+void Session::AddDraftVocabTokens(std::span<const std::int32_t> tokens,
+                                  bool generated) {
+  if (!sv_on_ || tokens.empty()) return;
+  const auto n_vocab = static_cast<std::int32_t>(model_.config().n_vocab);
+  if (!generated && sv_seed_count_ > 0 && tokens.size() > 16384u) {
+    tokens = tokens.last(16384u);
+  }
+  const std::size_t tail_start = tokens.size() > 64u ? tokens.size() - 64u : 0u;
+  std::uint32_t tail_seen = 0;
+  std::uint32_t tail_miss = 0;
+  for (std::size_t idx = 0; idx < tokens.size(); ++idx) {
+    const std::int32_t id = tokens[idx];
+    if (id < 0 || id >= n_vocab) continue;
+    const bool have = (sv_slot_[static_cast<std::size_t>(id)] >= 0);
+    if (generated) {
+      sv_miss_ema_ = 0.88f * sv_miss_ema_ + (have ? 0.0f : 0.12f);
+    } else if (sv_seed_count_ > 0 && idx >= tail_start) {
+      ++tail_seen;
+      if (!have) ++tail_miss;
+    }
+    if (have) continue;
+    std::uint32_t slot = 0;
+    if (sv_ids_.size() < sv_cap_) {
+      slot = static_cast<std::uint32_t>(sv_ids_.size());
+      sv_ids_.push_back(id);
+    } else {
+      const std::uint32_t dyn = sv_cap_ - sv_seed_count_;
+      if (dyn == 0) continue;
+      slot = sv_seed_count_ + sv_ring_;
+      sv_ring_ = (sv_ring_ + 1u) % dyn;
+      const std::int32_t evicted = sv_ids_[slot];
+      sv_slot_[static_cast<std::size_t>(evicted)] = -1;
+      sv_ids_[slot] = id;
+    }
+    sv_slot_[static_cast<std::size_t>(id)] = static_cast<std::int32_t>(slot);
+    if (sv_dirty_[slot] == 0) {
+      sv_dirty_[slot] = 1;
+      sv_dirty_slots_.push_back(static_cast<std::int32_t>(slot));
+    }
+  }
+  if (!generated && tail_seen >= 16u) {
+    const float tail_rate =
+        static_cast<float>(tail_miss) / static_cast<float>(tail_seen);
+    if (tail_rate > 0.12f) {
+      sv_miss_ema_ = std::max(sv_miss_ema_, tail_rate);
+    }
+  }
+}
+
+bool Session::FlushDraftVocab(std::string* error) {
+  if (!sv_on_ || sv_dirty_slots_.empty()) return true;
+  const std::uint32_t n_pairs =
+      static_cast<std::uint32_t>(sv_dirty_slots_.size());
+  sv_pairs_host_.resize(static_cast<std::size_t>(n_pairs) * 2u);
+  for (std::uint32_t i = 0; i < n_pairs; ++i) {
+    const std::int32_t slot = sv_dirty_slots_[i];
+    sv_pairs_host_[2u * i] = slot;
+    sv_pairs_host_[2u * i + 1u] = sv_ids_[static_cast<std::size_t>(slot)];
+    sv_dirty_[static_cast<std::size_t>(slot)] = 0;
+  }
+  sv_dirty_slots_.clear();
+  if (hipMemcpyAsync(d_sv_pairs_, sv_pairs_host_.data(),
+                     sv_pairs_host_.size() * sizeof(std::int32_t),
+                     hipMemcpyHostToDevice, stream_) != hipSuccess) {
+    if (error) *error = "ling32air: failed to copy draft vocab pairs";
+    return false;
+  }
+  return CheckKernel(
+      ling32_gather_rows(model_.output().ptr, d_sv_w_, d_sv_pairs_, n_pairs,
+                         sv_row_bytes_, stream_),
+      "draft_vocab_gather", error);
 }
 
 bool Session::Reset(std::string* error) {
@@ -502,6 +716,9 @@ bool Session::Reset(std::string* error) {
   pass_logits_.clear();
   mtp_anchor_cached_ = false;
   mtp_anchor_tok_ = -1;
+  sv_miss_ema_ = 0.0f;
+  sv_active_ = true;
+  sv_synced_history_ = 0;
   return true;
 }
 
@@ -514,6 +731,9 @@ std::int32_t* Session::BeginRestore(std::uint32_t n) {
   pass_logits_.clear();
   mtp_anchor_cached_ = false;
   mtp_anchor_tok_ = -1;
+  sv_miss_ema_ = 0.0f;
+  sv_active_ = true;
+  sv_synced_history_ = 0;
   return history_.data();
 }
 
@@ -587,6 +807,12 @@ bool Session::Evaluate(std::span<const std::int32_t> tokens,
   }
   history_.insert(history_.end(), tokens.begin(), tokens.end());
   position_ += static_cast<std::uint32_t>(tokens.size());
+  mtp_anchor_cached_ = false;
+  mtp_anchor_tok_ = -1;
+  if (sv_on_) {
+    AddDraftVocabTokens(tokens, /*generated=*/tokens.size() == 1u);
+    sv_synced_history_ = history_.size();
+  }
   if (logits_out != nullptr && logits_out != &last_logits_) {
     last_logits_ = *logits_out;
   }
@@ -620,17 +846,19 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
                           const std::int32_t* d_rope_t,
                           const std::int32_t* d_rope_hw, bool inject_images,
                           bool want_argmax, float* d_h_out,
-                          std::int32_t* argmax_out, std::string* error) {
+                          std::int32_t* argmax_out, float* prob_out,
+                          bool use_short_vocab, std::string* error) {
   if (!enable_mtp_ || tokens.empty()) return true;
   const auto& cfg = model_.config();
   const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
   const std::uint32_t total_kv = pos_start + n;
   const auto& M = model_.mtp_layer();
+  const bool kv_only = MtpKvOnlyEnabled() && (d_h_out == nullptr) && !want_argmax;
   const bool batched = (n > kDecodeMax);
   const bool use_flash_mla =
       batched && M.wk_b_f16.ptr != nullptr && M.wv_b_f16.ptr != nullptr &&
       (n > kMlaAbsorbedPrefillMax || total_kv <= 4u * n);
-  if (!use_flash_mla && n > kMtpSubChunk) {
+  if (!kv_only && !use_flash_mla && n > kMtpSubChunk) {
     for (std::uint32_t off = 0; off < n; off += kMtpSubChunk) {
       const std::uint32_t sn = std::min(kMtpSubChunk, n - off);
       const bool is_last = (off + sn == n);
@@ -640,7 +868,8 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
               pos_start + off, d_rope_t ? d_rope_t + off : nullptr,
               d_rope_hw ? d_rope_hw + 2u * off : nullptr, inject_images,
               is_last && want_argmax, is_last ? d_h_out : nullptr,
-              is_last ? argmax_out : nullptr, error)) {
+              is_last ? argmax_out : nullptr, is_last ? prob_out : nullptr,
+              use_short_vocab, error)) {
         return false;
       }
     }
@@ -724,6 +953,26 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
       return false;
     }
     norm_h = d_norm_h_;
+  }
+
+  if (kv_only) {
+    // Prefill and accepted-token MTP catch-up only need blk.42's latent KV
+    // rows: blk.42 is an MLA layer with no recurrent state, and neither its
+    // attention output nor its MoE FFN is read when d_h_out == nullptr &&
+    // !want_argmax. Bit-identical to a full pass for mtp_kv_.
+    if (!LaunchProj(M.wkv_a_mqa, d_norm_, norm_h, d_kva_, cfg.mla_dk,
+                    cfg.d_model, n, d_gemv_scratch_, blas, stream_,
+                    "mtp_kva_only", error) ||
+        !CheckKernel(
+            ling32_mla_kv_prep_store(
+                d_kva_, static_cast<const float*>(M.attn_kv_a_norm.ptr),
+                mtp_kv_, max_context_, d_pos_, rope_t_ptr, d_rope_hw, n,
+                cfg.kv_lora_rank, cfg.qk_rope_head_dim, cfg.rope_freq_base,
+                cfg.rms_norm_eps, stream_),
+            "mtp_kv_prep", error)) {
+      return false;
+    }
+    return true;
   }
 
   if (!LaunchProjPair(M.wq, d_q_, q_total, M.wkv_a_mqa, d_kva_, cfg.mla_dk,
@@ -1015,22 +1264,44 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
       return false;
     }
     if (want_argmax) {
-      if (!LaunchProj(model_.output(), h_dst, nullptr, d_logits_, cfg.n_vocab,
-                      cfg.d_model, 1, d_gemv_scratch_, blas, stream_,
-                      "mtp_lm_head", error) ||
-          !CheckKernel(ling32_argmax(d_logits_, 1, cfg.n_vocab, d_argmax_,
-                                     stream_),
-                       "mtp_argmax", error)) {
+      const bool sv_active = use_short_vocab && sv_on_ && !sv_ids_.empty();
+      const DeviceTensor head_w =
+          sv_active
+              ? DeviceTensor{d_sv_w_, model_.output().type,
+                             static_cast<std::size_t>(sv_ids_.size()) *
+                                 sv_row_bytes_}
+              : model_.output();
+      const std::uint32_t head_n =
+          sv_active ? static_cast<std::uint32_t>(sv_ids_.size()) : cfg.n_vocab;
+      if (!LaunchProj(head_w, h_dst, nullptr, d_logits_, head_n, cfg.d_model, 1,
+                      d_gemv_scratch_, blas, stream_, "mtp_lm_head", error) ||
+          !CheckKernel(
+              ling32_top1_prob(
+                  d_logits_, head_n, reinterpret_cast<std::int32_t*>(d_top1_pair_),
+                  reinterpret_cast<float*>(
+                      reinterpret_cast<std::uint8_t*>(d_top1_pair_) +
+                      offsetof(Top1Pair, prob)),
+                  stream_),
+              "mtp_top1_prob", error)) {
         return false;
       }
-      std::int32_t id = 0;
-      if (hipMemcpyAsync(&id, d_argmax_, sizeof(std::int32_t),
+      Top1Pair pair{0, 0.0f};
+      if (hipMemcpyAsync(&pair, d_top1_pair_, sizeof(Top1Pair),
                          hipMemcpyDeviceToHost, stream_) != hipSuccess ||
           hipStreamSynchronize(stream_) != hipSuccess) {
-        if (error) *error = "ling32air: failed to read MTP argmax";
+        if (error) *error = "ling32air: failed to read MTP top1";
         return false;
       }
+      std::int32_t id = pair.id;
+      if (sv_active) {
+        if (id >= 0 && static_cast<std::size_t>(id) < sv_ids_.size()) {
+          id = sv_ids_[static_cast<std::size_t>(id)];
+        } else {
+          id = 0;
+        }
+      }
       if (argmax_out) *argmax_out = id;
+      if (prob_out) *prob_out = pair.prob;
     }
   }
   return true;
@@ -1038,8 +1309,10 @@ bool Session::RunMtpLayer(std::span<const std::int32_t> tokens,
 
 bool Session::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
                        std::vector<std::int32_t>* out_drafts,
-                       std::string* error) {
+                       std::string* error, float conf_floor, float first_floor,
+                       std::vector<float>* out_confs) {
   out_drafts->clear();
+  if (out_confs) out_confs->clear();
   if (!enable_mtp_ || max_drafts == 0 || position_ == 0) return true;
   const std::uint32_t room =
       position_ + 1 < max_context_ ? max_context_ - position_ - 1 : 0;
@@ -1047,25 +1320,65 @@ bool Session::DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
       std::min<std::uint32_t>({max_drafts, room, kVerifyMax - 1});
   if (count == 0) return true;
 
+  bool use_short_vocab = false;
+  if (sv_on_) {
+    if (sv_synced_history_ < history_.size()) {
+      AddDraftVocabTokens(
+          std::span<const std::int32_t>(history_).subspan(sv_synced_history_),
+          /*generated=*/false);
+      sv_synced_history_ = history_.size();
+    }
+    const std::int32_t anchor_arr[1] = {anchor};
+    AddDraftVocabTokens(std::span<const std::int32_t>(anchor_arr, 1),
+                        /*generated=*/true);
+    if (sv_active_ && sv_miss_ema_ >= kDraftVocabMissDisable) {
+      sv_active_ = false;
+    } else if (!sv_active_ && sv_miss_ema_ < kDraftVocabMissEnable) {
+      sv_active_ = true;
+    }
+    use_short_vocab = sv_active_ && !sv_ids_.empty();
+    if (use_short_vocab) {
+      if (!FlushDraftVocab(error)) return false;
+    }
+  }
+
   const std::int32_t eos = model_.tokenizer().eos();
   std::int32_t cur_tok = anchor;
   const float* cur_h = d_pending_h_;
+  float cum_prob = 1.0f;
 
   for (std::uint32_t step = 0; step < count; ++step) {
     std::int32_t draft_tok = 0;
+    float draft_prob = 1.0f;
     const std::int32_t one[1] = {cur_tok};
+    const bool need_h_out = (step + 1u < count);
     if (!RunMtpLayer(std::span<const std::int32_t>(one, 1), cur_h,
                      position_ + step, nullptr, nullptr,
                      /*inject_images=*/false, /*want_argmax=*/true,
-                     d_mtp_h_tmp_, &draft_tok, error)) {
+                     need_h_out ? d_mtp_h_tmp_ : nullptr, &draft_tok,
+                     &draft_prob, use_short_vocab, error)) {
       return false;
     }
-    out_drafts->push_back(draft_tok);
     if (step == 0) {
       mtp_anchor_cached_ = true;
       mtp_anchor_tok_ = anchor;
+      if (first_floor > 0.0f && draft_prob < first_floor) break;
     }
+    out_drafts->push_back(draft_tok);
+    if (out_confs) out_confs->push_back(draft_prob);
     if (draft_tok == eos) break;
+    cum_prob *= draft_prob;
+    if (conf_floor > 0.0f) {
+      // Depth-aware confidence gate:
+      // - Allow chaining draft 1 (K=2) unless draft 0 is genuinely uncertain
+      //   (< 0.5 * conf_floor, e.g. < 0.35 for conf_floor = 0.70).
+      // - Require high cumulative confidence (>= 0.80 * conf_floor, e.g. >= 0.56)
+      //   before chaining draft 2+ (K >= 3) where W >= 4 verify costs more.
+      const float step_thr =
+          (step == 0) ? (0.50f * conf_floor) : (0.80f * conf_floor);
+      const float metric = (step == 0) ? draft_prob : cum_prob;
+      if (metric < step_thr) break;
+    }
     cur_tok = draft_tok;
     cur_h = d_mtp_h_tmp_;
   }
@@ -1143,11 +1456,11 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
   }
 
   // 2. Sync MTP KV cache for accepted tokens and update d_pending_h_.
+  const bool anchor_already_exact =
+      mtp_anchor_cached_ && mtp_anchor_tok_ == verify_tokens_[0];
   if (enable_mtp_) {
     const std::size_t row_bytes =
         static_cast<std::size_t>(cfg.d_model) * sizeof(float);
-    const bool anchor_already_exact =
-        mtp_anchor_cached_ && mtp_anchor_tok_ == verify_tokens_[0];
     if (anchor_already_exact) {
       // mtp_kv_[position_] was already populated during DraftMtp step 0 using
       // the exact trunk d_pending_h_. Only refresh accepted drafts [1..kept-1].
@@ -1157,7 +1470,7 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
                                              kept - 1),
                 d_h_nextn_, position_ + 1, nullptr, nullptr,
                 /*inject_images=*/false, /*want_argmax=*/false, nullptr,
-                nullptr, error)) {
+                nullptr, nullptr, /*use_short_vocab=*/false, error)) {
           return false;
         }
       }
@@ -1179,7 +1492,7 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
               std::span<const std::int32_t>(verify_tokens_.data(), kept),
               d_h_shift_, position_, nullptr, nullptr,
               /*inject_images=*/false, /*want_argmax=*/false, nullptr, nullptr,
-              error)) {
+              nullptr, /*use_short_vocab=*/false, error)) {
         return false;
       }
     }
@@ -1194,11 +1507,27 @@ bool Session::Keep(std::uint32_t kept, std::string* error) {
   mtp_anchor_cached_ = false;
   mtp_anchor_tok_ = -1;
 
-  // 3. Update host frontier logits, history, and position.
+  // 3. Update host frontier logits, history, short-vocab ring, and position.
   const auto chosen = PassLogits(kept - 1);
   last_logits_.assign(chosen.begin(), chosen.end());
   history_.insert(history_.end(), verify_tokens_.begin(),
                   verify_tokens_.begin() + kept);
+  if (sv_on_) {
+    // verify_tokens_[0] (anchor) was already observed in DraftMtp when drafted;
+    // observe any accepted drafts [1..kept-1] (or all kept if lookup-drafted).
+    if (anchor_already_exact) {
+      if (kept > 1u) {
+        AddDraftVocabTokens(
+            std::span<const std::int32_t>(verify_tokens_.data() + 1, kept - 1),
+            /*generated=*/true);
+      }
+    } else {
+      AddDraftVocabTokens(
+          std::span<const std::int32_t>(verify_tokens_.data(), kept),
+          /*generated=*/true);
+    }
+    sv_synced_history_ = history_.size();
+  }
   position_ += kept;
   verify_tokens_.clear();
   return true;
@@ -1939,7 +2268,7 @@ bool Session::EvalChunk(std::span<const std::int32_t> tokens,
     }
     if (!RunMtpLayer(tokens, d_h_shift_, pos_start, rope_t_ptr, rope_hw_ptr,
                      /*inject_images=*/has_2d, /*want_argmax=*/false, nullptr,
-                     nullptr, error)) {
+                     nullptr, nullptr, /*use_short_vocab=*/false, error)) {
       return false;
     }
     if (hipMemcpyAsync(

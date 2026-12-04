@@ -44,6 +44,18 @@ int ling32_rms_norm_concat2(const float* e, const float* enorm, const float* h,
 int ling32_argmax(const float* logits, uint32_t rows, uint32_t dim,
                   int32_t* out_ids, hipStream_t stream);
 
+/* Single-row argmax + exact softmax probability (1 / sum_i exp(x_i - max)):
+ * writes out_id[0] and out_prob[0]. */
+int ling32_top1_prob(const float* logits, uint32_t dim, int32_t* out_id,
+                     float* out_prob, hipStream_t stream);
+
+/* Gather quantized/raw rows into a packed table:
+ * for each p < n_pairs, copies row_bytes from src[pairs[2*p+1]] to
+ * dst[pairs[2*p]]. */
+int ling32_gather_rows(const void* src, void* dst, const int32_t* pairs,
+                       uint32_t n_pairs, uint64_t row_bytes,
+                       hipStream_t stream);
+
 /* out = a + b (count floats); out may alias either. */
 int ling32_add(const float* a, const float* b, float* out, uint64_t count,
                hipStream_t stream);

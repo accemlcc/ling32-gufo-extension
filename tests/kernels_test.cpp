@@ -1735,6 +1735,79 @@ void TestGpuRoutedPlan() {
   (void)hipFree(d_tiles);
 }
 
+void TestTop1ProbAndGatherRows() {
+  for (uint32_t dim : {17u, 256u, 16384u, 157184u}) {
+    std::vector<float> logits = Random(dim, -4.0f, 4.0f);
+    const uint32_t peak = (dim * 7u) / 11u;
+    logits[peak] = 11.5f;
+    if (dim > 500) {
+      logits[(peak + 137u) % dim] = 10.7f;
+    }
+    double max_v = -1e30;
+    int32_t want_id = 0;
+    for (uint32_t i = 0; i < dim; ++i) {
+      if (logits[i] > max_v) {
+        max_v = logits[i];
+        want_id = static_cast<int32_t>(i);
+      }
+    }
+    double sum_exp = 0.0;
+    for (uint32_t i = 0; i < dim; ++i) {
+      sum_exp += std::exp(static_cast<double>(logits[i]) - max_v);
+    }
+    const double want_prob = 1.0 / sum_exp;
+
+    auto* d_logits = Device(logits);
+    auto* d_id = DeviceZeros<int32_t>(1);
+    auto* d_prob = DeviceZeros<float>(1);
+    Expect(ling32_top1_prob(d_logits, dim, d_id, d_prob, nullptr) == 0,
+           "top1_prob launch");
+    const auto h_id = Host(d_id, 1);
+    const auto h_prob = Host(d_prob, 1);
+    Expect(h_id[0] == want_id, "top1_prob id dim=" + std::to_string(dim));
+    Expect(std::fabs(static_cast<double>(h_prob[0]) - want_prob) < 1e-5,
+           "top1_prob prob dim=" + std::to_string(dim));
+    (void)hipFree(d_logits);
+    (void)hipFree(d_id);
+    (void)hipFree(d_prob);
+  }
+
+  for (uint64_t row_bytes : {2100ull, 103ull}) {
+    constexpr uint32_t kSrcRows = 64;
+    constexpr uint32_t kDstRows = 24;
+    std::vector<uint8_t> src(kSrcRows * row_bytes);
+    for (std::size_t i = 0; i < src.size(); ++i) {
+      src[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+    std::vector<uint8_t> dst(kDstRows * row_bytes, 0xA5u);
+    std::vector<int32_t> pairs;
+    const uint32_t n_pairs = 16;
+    for (uint32_t p = 0; p < n_pairs; ++p) {
+      const int32_t dst_slot = static_cast<int32_t>((p * 5u + 3u) % kDstRows);
+      const int32_t src_row = static_cast<int32_t>((p * 11u + 7u) % kSrcRows);
+      pairs.push_back(dst_slot);
+      pairs.push_back(src_row);
+      std::memcpy(dst.data() + static_cast<std::size_t>(dst_slot) * row_bytes,
+                  src.data() + static_cast<std::size_t>(src_row) * row_bytes,
+                  row_bytes);
+    }
+    auto* d_src = Device(src);
+    std::vector<uint8_t> dst_init(kDstRows * row_bytes, 0xA5u);
+    auto* d_dst = Device(dst_init);
+    auto* d_pairs = Device(pairs);
+    Expect(ling32_gather_rows(d_src, d_dst, d_pairs, n_pairs, row_bytes,
+                              nullptr) == 0,
+           "gather_rows launch");
+    const auto got = Host(d_dst, dst.size());
+    Expect(got == dst,
+           "gather_rows bytes row_bytes=" + std::to_string(row_bytes));
+    (void)hipFree(d_src);
+    (void)hipFree(d_dst);
+    (void)hipFree(d_pairs);
+  }
+  std::printf("TestTop1ProbAndGatherRows: OK\n");
+}
+
 void BenchMla217k() {
   constexpr uint32_t nh = 32, dk = 576, dv = 512;
   constexpr uint32_t kCtx = 217000;
@@ -1880,6 +1953,7 @@ int main(int argc, char** argv) {
   TestFlashMlaAndFastKda();
   TestAbsorbedMlaWmma();
   TestGpuRoutedPlan();
+  TestTop1ProbAndGatherRows();
 
   if (g_failures != 0) {
     std::fprintf(stderr, "ling32air_kernels_test: %d failure(s)\n", g_failures);

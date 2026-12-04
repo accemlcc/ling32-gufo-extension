@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <gufo/ext/component_cache_resources.hpp>
 #include <gufo/ext/gguf_identity.hpp>
@@ -41,7 +44,40 @@ constexpr std::string_view kStateAbi = "ling32-air-gfx1151-state-v3";
 // At 32K context, 7 MLA + 1 MTP layers take ~302 MiB + 78.6 MiB KDA.
 constexpr std::uint32_t kDefaultContext = 32768;
 constexpr std::size_t kBatchTransferStreams = 8;
-constexpr std::uint32_t kDefaultMtpDrafts = 2;
+constexpr std::uint32_t kDefaultMtpDrafts = 3;
+
+struct MtpDraftPolicy {
+  bool adaptive = true;
+  std::uint32_t max_k_override = 0;
+  float conf_floor = 0.70f;
+  double lookup_pause_thr = 0.50;
+  std::uint32_t lookup_pause_rounds = 32;
+};
+
+const MtpDraftPolicy& GetMtpDraftPolicy() noexcept {
+  static const MtpDraftPolicy policy = [] {
+    MtpDraftPolicy p;
+    if (const char* e = std::getenv("LING32_DRAFT_POLICY")) {
+      if (std::strcmp(e, "fixed") == 0 || std::strcmp(e, "stock") == 0) {
+        p.adaptive = false;
+        p.conf_floor = 0.0f;
+        p.lookup_pause_rounds = 0;
+      } else {
+        int maxk = 0;
+        float floor = p.conf_floor;
+        const int parsed = std::sscanf(e, "%d,%f", &maxk, &floor);
+        if (parsed >= 1 && maxk > 0) {
+          p.max_k_override = static_cast<std::uint32_t>(maxk);
+        }
+        if (parsed >= 2 && floor >= 0.0f) {
+          p.conf_floor = floor;
+        }
+      }
+    }
+    return p;
+  }();
+  return policy;
+}
 
 std::size_t CacheCeilingBytes() {
   return std::max(HostSnapshotCeilingBytes(), HostSnapshotBudgetBytes());
@@ -152,7 +188,44 @@ class Ling32TextRunnerState final : public TextRunnerState {
     (void)adapter_->Invalidate(*slot_);
     position_ = 0;
     lookup_.Clear();
+    ResetSpecState();
     set_images(nullptr);
+  }
+
+  void ResetSpecState() noexcept {
+    mtp_streak_ = 0;
+    lookup_ema_ = 0.6;
+    lookup_pause_ = 0;
+  }
+
+  [[nodiscard]] std::uint32_t mtp_streak() const noexcept {
+    return mtp_streak_;
+  }
+  void ObserveMtp(std::size_t proposed, std::size_t accepted) noexcept {
+    if (proposed > 0 && accepted == proposed) {
+      ++mtp_streak_;
+    } else {
+      mtp_streak_ = 0;
+    }
+  }
+
+  [[nodiscard]] bool LookupPaused() noexcept {
+    if (lookup_pause_ > 0) {
+      --lookup_pause_;
+      return true;
+    }
+    return false;
+  }
+
+  void ObserveLookup(std::size_t proposed, std::size_t accepted, double thr,
+                     std::uint32_t pause_rounds) noexcept {
+    if (pause_rounds == 0 || proposed == 0) return;
+    lookup_ema_ =
+        0.7 * lookup_ema_ + 0.3 * static_cast<double>(accepted) / proposed;
+    if (lookup_ema_ < thr) {
+      lookup_pause_ = pause_rounds;
+      lookup_ema_ = 0.6;
+    }
   }
 
   [[nodiscard]] Session& session() const { return *session_; }
@@ -176,6 +249,9 @@ class Ling32TextRunnerState final : public TextRunnerState {
   cache::Adapter* adapter_{nullptr};
   cache::Slot* slot_{nullptr};
   std::size_t position_{0};
+  std::uint32_t mtp_streak_{0};
+  double lookup_ema_{0.6};
+  std::uint32_t lookup_pause_{0};
 };
 
 Ling32TextRunnerState& RequireState(TextRunnerState& state) {
@@ -445,11 +521,13 @@ class Ling32TextRunner final : public HipTextModelRunner {
   void PreparePrefixReuse(TextRunnerState& state,
                           std::span<const TextRunnerToken> prefix)
       const override {
-    if (RequireState(state).position() != prefix.size()) {
+    auto& ling = RequireState(state);
+    if (ling.position() != prefix.size()) {
       throw std::logic_error(
           "Ling-3.2-air reused prefix does not match checkpoint");
     }
-    RequireState(state).lookup().BeginRequest();
+    ling.lookup().BeginRequest();
+    ling.ResetSpecState();
   }
 
   [[nodiscard]] static std::size_t StepTokens(
@@ -486,6 +564,7 @@ class Ling32TextRunner final : public HipTextModelRunner {
         StepTokens(ling, prompt, offset, max_input_tokens);
     const auto tokens = EngineTokens(prompt.subspan(offset, consumed));
     ling.lookup().BeginRequest();
+    ling.ResetSpecState();
     std::string error;
     if (!ling.session().Prompt(tokens, &error)) {
       throw std::runtime_error("Ling-3.2-air prefill failed: " + error);
@@ -539,15 +618,32 @@ class Ling32TextRunner final : public HipTextModelRunner {
 
     std::vector<std::int32_t> proposals;
     lookup::PromptLookup<std::int32_t>::Match copy{};
+    const auto& policy = GetMtpDraftPolicy();
     if (!anchor.stop && room > 0 && use_mtp_) {
-      copy = Copy(ling, static_cast<std::int32_t>(anchor.token), work, room,
-                  &proposals);
+      if (!ling.LookupPaused()) {
+        copy = Copy(ling, static_cast<std::int32_t>(anchor.token), work, room,
+                    &proposals);
+      }
       if (proposals.empty() && mtp_drafts_ > 0 && model_->has_mtp()) {
         std::string error;
-        const std::uint32_t want = static_cast<std::uint32_t>(
-            std::min<std::size_t>(mtp_drafts_, room));
+        std::uint32_t target = mtp_drafts_;
+        if (policy.adaptive) {
+          const std::uint32_t max_k = std::min<std::uint32_t>(
+              policy.max_k_override > 0 ? policy.max_k_override : mtp_drafts_,
+              Session::kVerifyMax - 1);
+          const std::uint32_t streak = ling.mtp_streak();
+          if (streak >= 2u) {
+            target = max_k;
+          } else if (streak >= 1u) {
+            target = std::min<std::uint32_t>(max_k, 3u);
+          } else {
+            target = std::min<std::uint32_t>(max_k, 2u);
+          }
+        }
+        const std::uint32_t want =
+            static_cast<std::uint32_t>(std::min<std::size_t>(target, room));
         if (!session.DraftMtp(static_cast<std::int32_t>(anchor.token), want,
-                              &proposals, &error)) {
+                              &proposals, &error, policy.conf_floor)) {
           throw std::runtime_error("Ling-3.2-air MTP draft failed: " + error);
         }
       }
@@ -615,6 +711,10 @@ class Ling32TextRunner final : public HipTextModelRunner {
     ling.set_position(session.position());
     if (copy.length != 0) {
       ling.lookup().Observe(copy.start, proposals.size(), kept - 1);
+      ling.ObserveLookup(proposals.size(), kept - 1, policy.lookup_pause_thr,
+                         policy.lookup_pause_rounds);
+    } else {
+      ling.ObserveMtp(proposals.size(), kept - 1);
     }
     sampler.CopyDrawStateFrom(work);
     step.draft_rounds = 1;

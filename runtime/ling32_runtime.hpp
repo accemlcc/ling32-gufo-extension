@@ -234,8 +234,13 @@ class Session {
 
   /// Chain up to `max_drafts` speculative tokens from native MTP (`blk.42`)
   /// starting with `anchor` at `position_`. Leaves committed state untouched.
+  /// Optional `conf_floor` stops chaining further drafts after a draft whose
+  /// softmax probability falls below `conf_floor`; optional `first_floor`
+  /// aborts drafting entirely when draft 0's probability falls below it.
   bool DraftMtp(std::int32_t anchor, std::uint32_t max_drafts,
-                std::vector<std::int32_t>* out_drafts, std::string* error);
+                std::vector<std::int32_t>* out_drafts, std::string* error,
+                float conf_floor = 0.0f, float first_floor = 0.0f,
+                std::vector<float>* out_confs = nullptr);
 
   /// Run a multi-token verify pass (1..kVerifyMax tokens) with KDA snapshots
   /// and compute all `n` target logit rows (`PassLogits(0..n-1)`). Call
@@ -319,7 +324,17 @@ class Session {
                    std::uint32_t pos_start, const std::int32_t* d_rope_t,
                    const std::int32_t* d_rope_hw, bool inject_images,
                    bool want_argmax, float* d_h_out, std::int32_t* argmax_out,
-                   std::string* error);
+                   float* prob_out, bool use_short_vocab, std::string* error);
+
+  bool InitDraftVocab(std::string* error);
+  void AddDraftVocabTokens(std::span<const std::int32_t> tokens,
+                           bool generated);
+  bool FlushDraftVocab(std::string* error);
+
+  struct Top1Pair {
+    std::int32_t id;
+    float prob;
+  };
 
   const Model& model_;
   std::uint32_t max_context_ = 0;
@@ -365,7 +380,26 @@ class Session {
   float* d_h_shift_ = nullptr;      // [kPrefillMax][2560]
   float* d_mtp_h_tmp_ = nullptr;    // [2560]
   std::int32_t* d_argmax_ = nullptr;  // [kVerifyMax]
+  Top1Pair* d_top1_pair_ = nullptr;   // [1] {id, prob} for DraftMtp
   float* d_verify_logits_ = nullptr;  // [kVerifyMax][n_vocab]
+
+  // Short-vocabulary MTP draft head (seed + dynamic conversation ring,
+  // automatic fallback to full LM head when miss rate >= 15%).
+  bool sv_on_ = false;
+  bool sv_active_ = true;
+  std::uint32_t sv_cap_ = 0;
+  std::uint32_t sv_seed_count_ = 0;
+  std::uint32_t sv_ring_ = 0;
+  std::uint64_t sv_row_bytes_ = 0;
+  float sv_miss_ema_ = 0.0f;
+  std::size_t sv_synced_history_ = 0;
+  std::vector<std::int32_t> sv_slot_;
+  std::vector<std::int32_t> sv_ids_;
+  std::vector<std::uint8_t> sv_dirty_;
+  std::vector<std::int32_t> sv_dirty_slots_;
+  std::vector<std::int32_t> sv_pairs_host_;
+  std::uint8_t* d_sv_w_ = nullptr;
+  std::int32_t* d_sv_pairs_ = nullptr;
 
   bool InjectImageEmbeddings(float* d_dst, std::uint32_t pos_start,
                              std::uint32_t n, std::string* error);

@@ -244,6 +244,8 @@ int main(int argc, char** argv) {
   std::string prompt;
   std::size_t max_tokens = 32;
   std::uint32_t mtp_drafts = 0;
+  float conf_floor = 0.0f;
+  bool adaptive = false;
 
   for (int i = 2; i < argc; ++i) {
     const std::string arg = argv[i];
@@ -259,6 +261,11 @@ int main(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1][0] >= '0' && argv[i + 1][0] <= '9') {
         mtp_drafts = static_cast<std::uint32_t>(std::strtoul(argv[++i], nullptr, 10));
       }
+    } else if (arg == "--conf-floor" && i + 1 < argc) {
+      conf_floor = std::strtof(argv[++i], nullptr);
+    } else if (arg == "--adaptive") {
+      adaptive = true;
+      if (conf_floor == 0.0f) conf_floor = 0.70f;
     }
   }
 
@@ -298,21 +305,116 @@ int main(int argc, char** argv) {
   const double pp_s = SecondsSince(t_pp0);
   std::int32_t next_tok = Argmax(logits);
   std::vector<std::int32_t> out = {next_tok};
+  const std::int32_t eos = model->tokenizer().eos();
+  std::size_t rounds = 0, drafted_tot = 0, accepted_tot = 0;
+  std::uint32_t streak = 0;
   const auto t_tg0 = Clock::now();
-  for (std::size_t step = 1; step < max_tokens; ++step) {
-    if (next_tok == model->tokenizer().eos()) break;
-    if (!session->Step(next_tok, &logits, &next_tok, &err)) {
-      std::fprintf(stderr, "Step failed: %s\n", err.c_str());
-      return 1;
+  if (mtp_drafts == 0 || !model->has_mtp()) {
+    for (std::size_t step = 1; step < max_tokens; ++step) {
+      if (next_tok == eos) break;
+      if (!session->Step(next_tok, &logits, &next_tok, &err)) {
+        std::fprintf(stderr, "Step failed: %s\n", err.c_str());
+        return 1;
+      }
+      out.push_back(next_tok);
     }
-    out.push_back(next_tok);
+  } else {
+    std::vector<std::int32_t> drafts;
+    std::vector<std::int32_t> verify_buf;
+    while (out.size() < max_tokens && next_tok != eos) {
+      ++rounds;
+      std::uint32_t target = mtp_drafts;
+      if (adaptive) {
+        if (streak >= 2u) {
+          target = mtp_drafts;
+        } else if (streak >= 1u) {
+          target = std::min<std::uint32_t>(mtp_drafts, 3u);
+        } else {
+          target = std::min<std::uint32_t>(mtp_drafts, 2u);
+        }
+      }
+      const std::uint32_t room = static_cast<std::uint32_t>(
+          std::min<std::size_t>(target, max_tokens - out.size()));
+      drafts.clear();
+      if (room > 0) {
+        if (!session->DraftMtp(next_tok, room, &drafts, &err, conf_floor)) {
+          std::fprintf(stderr, "DraftMtp failed: %s\n", err.c_str());
+          return 1;
+        }
+      }
+      verify_buf.clear();
+      verify_buf.push_back(next_tok);
+      verify_buf.insert(verify_buf.end(), drafts.begin(), drafts.end());
+      if (!session->VerifyTokens(verify_buf, &err)) {
+        std::fprintf(stderr, "VerifyTokens failed: %s\n", err.c_str());
+        return 1;
+      }
+      drafted_tot += drafts.size();
+      std::uint32_t kept = 1;
+      std::int32_t bonus_tok = eos;
+      for (std::uint32_t i = 0; i < drafts.size(); ++i) {
+        const auto row = session->PassLogits(i);
+        std::int32_t best = 0;
+        float bv = row[0];
+        for (std::size_t j = 1; j < row.size(); ++j) {
+          if (row[j] > bv) {
+            bv = row[j];
+            best = static_cast<std::int32_t>(j);
+          }
+        }
+        if (best == drafts[i]) {
+          ++kept;
+          ++accepted_tot;
+          out.push_back(best);
+          if (best == eos || out.size() >= max_tokens) {
+            bonus_tok = best;
+            break;
+          }
+        } else {
+          bonus_tok = best;
+          out.push_back(best);
+          break;
+        }
+      }
+      if (kept == verify_buf.size() && out.size() < max_tokens &&
+          out.back() != eos) {
+        const auto row = session->PassLogits(kept - 1);
+        std::int32_t best = 0;
+        float bv = row[0];
+        for (std::size_t j = 1; j < row.size(); ++j) {
+          if (row[j] > bv) {
+            bv = row[j];
+            best = static_cast<std::int32_t>(j);
+          }
+        }
+        bonus_tok = best;
+        out.push_back(best);
+      }
+      if (!session->Keep(kept, &err)) {
+        std::fprintf(stderr, "Keep failed: %s\n", err.c_str());
+        return 1;
+      }
+      if (!drafts.empty() && kept - 1 == drafts.size()) {
+        ++streak;
+      } else {
+        streak = 0;
+      }
+      next_tok = bonus_tok;
+    }
   }
   const double tg_s = SecondsSince(t_tg0);
-  std::printf("pp=%.1f tok/s | tg=%.1f tok/s\nOutput: %s\n",
+  const std::size_t dec = out.size() > 1 ? out.size() - 1 : 0;
+  std::printf("pp=%.1f tok/s (%zu tok) | tg=%.1f tok/s (%zu tok in %.3fs)",
               static_cast<double>(toks.size()) / std::max(pp_s, 1e-6),
-              out.size() > 1 ? static_cast<double>(out.size() - 1) /
-                                   std::max(tg_s, 1e-6)
-                             : 0.0,
-              model->tokenizer().Decode(out).c_str());
+              toks.size(),
+              dec > 0 ? static_cast<double>(dec) / std::max(tg_s, 1e-6) : 0.0,
+              dec, tg_s);
+  if (rounds > 0) {
+    std::printf(" | mtp=%zu/%zu (%.1f%%, %.2f tok/rnd)", accepted_tot,
+                drafted_tot,
+                drafted_tot ? 100.0 * accepted_tot / drafted_tot : 0.0,
+                static_cast<double>(dec) / rounds);
+  }
+  std::printf("\nOutput: %s\n", model->tokenizer().Decode(out).c_str());
   return 0;
 }

@@ -365,7 +365,8 @@ class Ling32TextRunner final : public HipTextModelRunner {
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .multi_token_decode = true,
+                // Drafts (MTP, prompt lookup) only with --speculative mtp.
+                .multi_token_decode = use_mtp_,
                 .batched_multi_token_decode = false,
                 .batched_multi_token_decode_max_width = 1,
                 .prefix_reuse = true,
@@ -488,7 +489,11 @@ class Ling32TextRunner final : public HipTextModelRunner {
   [[nodiscard]] std::optional<std::size_t> CountPromptTokens(
       const ChatRequest& request) const override {
     if (HasImages(request)) {
-      return PrepareImages(request)->tokens.size();
+      // Counting reports a prompt longer than the context too (generation
+      // rejects it) and holds no prepared image beyond the bounded cache.
+      RequireVision();
+      return CountImagePromptTokens(model_->tokenizer(), request,
+                                    &image_cache_);
     }
     return TextModelRunner::CountPromptTokens(request);
   }
@@ -788,15 +793,19 @@ class Ling32TextRunner final : public HipTextModelRunner {
         request.messages, [](const auto& m) { return !m.images.empty(); });
   }
 
-  [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
-      const ChatRequest& request) const {
+  void RequireVision() const {
     if (!vision_) {
       throw std::invalid_argument(
           "Ling-3.2-air vision requires an mmproj GGUF (--mmproj)");
     }
-    return std::make_shared<ImagePrompt>(PrepareImagePrompt(
-        model_->tokenizer(), request, vision_->Identity(), max_context_,
-        &image_cache_));
+  }
+
+  [[nodiscard]] std::shared_ptr<const ImagePrompt> PrepareImages(
+      const ChatRequest& request) const {
+    RequireVision();
+    return std::make_shared<ImagePrompt>(
+        PrepareImagePrompt(model_->tokenizer(), request, vision_->Identity(),
+                           max_context_, &image_cache_));
   }
 
   std::shared_ptr<Model> model_;

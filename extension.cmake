@@ -72,6 +72,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_ling32air_hip
     gufo_ling32air
+    gufo_ext_cache
     gufo_ext_runtime
     gufo_ext_hip
 )

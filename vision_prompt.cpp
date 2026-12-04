@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <gufo/ext/sha256.hpp>
+#include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 
@@ -87,10 +89,16 @@ std::span<const std::uint8_t> ImagePrompt::IdentityForPrefix(
   return {};
 }
 
-ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
-                               const ext::ChatRequest& request,
-                               std::string_view encoder_identity,
-                               std::uint32_t max_context, ImageCache* cache) {
+namespace {
+
+// Expands the prompt for PrepareImagePrompt. Without keep_images it keeps no
+// prepared image and no cache identity: each image is released, or left to
+// the bounded cache, before the next one is read.
+ImagePrompt BuildImagePrompt(const Tokenizer& tokenizer,
+                             const ext::ChatRequest& request,
+                             std::string_view encoder_identity,
+                             std::uint32_t max_context, ImageCache* cache,
+                             bool keep_images) {
   std::vector<std::size_t> offsets;
   std::vector<ContentSpan> spans;
   std::size_t stable = 0;
@@ -144,9 +152,16 @@ ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
       throw std::invalid_argument("image part has no data");
     }
     const bool low = parts[i]->detail == ext::ChatMessage::ImageDetail::kLow;
-    auto image = cache ? cache->Get(parts[i]->bytes, low)
-                       : PrepareAndHash(*parts[i]->bytes, low);
-    const core::Image& pixels = image->pixels;
+    std::shared_ptr<const PreparedImage> image;
+    core::Image alone;
+    if (cache) {
+      image = cache->Get(parts[i]->bytes, low);
+    } else if (keep_images) {
+      image = PrepareAndHash(*parts[i]->bytes, low);
+    } else {
+      alone = PrepareImage(*parts[i]->bytes, low);
+    }
+    const core::Image& pixels = image ? image->pixels : alone;
     const ImageSpan span{static_cast<std::uint32_t>(prompt.tokens.size() + 1),
                          pixels.height / kFactor, pixels.width / kFactor};
     if (std::size_t{span.Rows()} + 2 >
@@ -157,16 +172,39 @@ ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
     prompt.tokens.push_back(start);
     prompt.tokens.insert(prompt.tokens.end(), span.Rows(), pad);
     prompt.tokens.push_back(end);
-    HashU32(identity, span.first);
-    HashU32(identity, pixels.width);
-    HashU32(identity, pixels.height);
-    identity.Update(image->digest);
-    prompt.images.push_back({std::move(image), span, identity.Digest()});
+    if (keep_images) {
+      HashU32(identity, span.first);
+      HashU32(identity, pixels.width);
+      HashU32(identity, pixels.height);
+      identity.Update(image->digest);
+      prompt.images.push_back({std::move(image), span, identity.Digest()});
+    }
   }
   append(std::string_view(text).substr(cursor));
-  const auto digest = identity.Finish();
-  prompt.cache_identity.assign(digest.begin(), digest.end());
+  if (keep_images) {
+    const auto digest = identity.Finish();
+    prompt.cache_identity.assign(digest.begin(), digest.end());
+  }
   return prompt;
+}
+
+}  // namespace
+
+ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
+                               const ext::ChatRequest& request,
+                               std::string_view encoder_identity,
+                               std::uint32_t max_context, ImageCache* cache) {
+  return BuildImagePrompt(tokenizer, request, encoder_identity, max_context,
+                          cache, true);
+}
+
+std::size_t CountImagePromptTokens(const Tokenizer& tokenizer,
+                                   const ext::ChatRequest& request,
+                                   ImageCache* cache) {
+  return BuildImagePrompt(tokenizer, request, {},
+                          std::numeric_limits<std::uint32_t>::max(), cache,
+                          false)
+      .tokens.size();
 }
 
 }  // namespace gufo::models::ling32_air

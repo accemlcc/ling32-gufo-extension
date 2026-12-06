@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "name": "ling32air",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api_version": ">= 0.3.29",
   "entry": "ling32air_register",
   "registration_target": "gufo_ling32air",
@@ -42,7 +42,7 @@
       "providers": [
         "ling32air"
       ],
-      "help": "Most tokens embedded MTP (blk.42) drafts per step, 1 to 7 (default 2)"
+      "help": "Most tokens embedded MTP (blk.42) drafts per step, 1 to 7 (default 3)"
     }
   ],
   "targets": {

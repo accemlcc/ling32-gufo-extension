@@ -34,6 +34,21 @@ void HashText(crypto::Sha256Hasher& hash, std::string_view text) {
       {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()});
 }
 
+crypto::Sha256Hasher StartIdentity(std::string_view encoder_identity) {
+  crypto::Sha256Hasher identity;
+  HashText(identity, "ling32-image-bicubic-rgb8-f32-v1");
+  HashText(identity, encoder_identity);
+  return identity;
+}
+
+void HashImage(crypto::Sha256Hasher& identity, const ImageSpan& span,
+               const PreparedImage& image) {
+  HashU32(identity, span.first);
+  HashU32(identity, image.pixels.width);
+  HashU32(identity, image.pixels.height);
+  identity.Update(image.digest);
+}
+
 std::int32_t SingleToken(const Tokenizer& tokenizer,
                          std::string_view spelling) {
   const std::int32_t id = tokenizer.Find(spelling);
@@ -128,9 +143,7 @@ ImagePrompt BuildImagePrompt(const Tokenizer& tokenizer,
     prompt.tokens.insert(prompt.tokens.end(), tokens.begin(), tokens.end());
   };
 
-  crypto::Sha256Hasher identity;
-  HashText(identity, "ling32-image-bicubic-rgb8-f32-v1");
-  HashText(identity, encoder_identity);
+  crypto::Sha256Hasher identity = StartIdentity(encoder_identity);
 
   std::vector<const ext::ChatMessage::ImagePart*> parts;
   for (const auto& message : request.messages) {
@@ -173,10 +186,7 @@ ImagePrompt BuildImagePrompt(const Tokenizer& tokenizer,
     prompt.tokens.insert(prompt.tokens.end(), span.Rows(), pad);
     prompt.tokens.push_back(end);
     if (keep_images) {
-      HashU32(identity, span.first);
-      HashU32(identity, pixels.width);
-      HashU32(identity, pixels.height);
-      identity.Update(image->digest);
+      HashImage(identity, span, *image);
       prompt.images.push_back({std::move(image), span, identity.Digest()});
     }
   }
@@ -184,6 +194,8 @@ ImagePrompt BuildImagePrompt(const Tokenizer& tokenizer,
   if (keep_images) {
     const auto digest = identity.Finish();
     prompt.cache_identity.assign(digest.begin(), digest.end());
+    prompt.encoder_identity = std::string(encoder_identity);
+    prompt.image_pad_token = static_cast<ext::TextRunnerToken>(pad);
   }
   return prompt;
 }
@@ -196,6 +208,65 @@ ImagePrompt PrepareImagePrompt(const Tokenizer& tokenizer,
                                std::uint32_t max_context, ImageCache* cache) {
   return BuildImagePrompt(tokenizer, request, encoder_identity, max_context,
                           cache, true);
+}
+
+std::optional<ImagePrompt> RealignImagePrompt(
+    const ImagePrompt& prompt, std::span<const ext::TextRunnerToken> tokens,
+    std::size_t common, std::size_t seam, std::size_t aligned_seam) {
+  if (common > seam || common > aligned_seam || aligned_seam > tokens.size()) {
+    return std::nullopt;
+  }
+  const auto move = [&](std::size_t position) {
+    return position >= seam ? position - seam + aligned_seam : position;
+  };
+
+  ImagePrompt out;
+  out.tokens.reserve(tokens.size());
+  for (const ext::TextRunnerToken t : tokens) {
+    if (t > static_cast<ext::TextRunnerToken>(
+                std::numeric_limits<std::int32_t>::max())) {
+      return std::nullopt;
+    }
+    out.tokens.push_back(static_cast<std::int32_t>(t));
+  }
+  out.stable_prefix_tokens = move(prompt.stable_prefix_tokens);
+  out.encoder_identity = prompt.encoder_identity;
+  out.image_pad_token = prompt.image_pad_token;
+
+  crypto::Sha256Hasher identity = StartIdentity(prompt.encoder_identity);
+  // Where the next replaced image's pads may begin.
+  std::size_t from = common;
+  for (const auto& image : prompt.images) {
+    if (!image.image) return std::nullopt;
+    ImageSpan span = image.span;
+    const std::size_t count = span.Rows();
+    const std::size_t first = span.first;
+    const std::size_t end = first + count;
+    if (end > common && first < seam) {
+      if (first < common || end > seam) return std::nullopt;
+      const auto at = ext::FindPlaceholderRun(tokens.first(aligned_seam), from,
+                                              prompt.image_pad_token, count);
+      if (!at || *at > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+      }
+      span.first = static_cast<std::uint32_t>(*at);
+      from = *at + count;
+    } else {
+      const std::size_t moved = move(first);
+      if (moved + count > tokens.size() ||
+          moved > std::numeric_limits<std::uint32_t>::max()) {
+        return std::nullopt;
+      }
+      span.first = static_cast<std::uint32_t>(moved);
+    }
+    HashImage(identity, span, *image.image);
+    out.images.push_back({image.image, span, identity.Digest()});
+  }
+  if (!out.images.empty()) {
+    const auto digest = identity.Finish();
+    out.cache_identity.assign(digest.begin(), digest.end());
+  }
+  return out;
 }
 
 std::size_t CountImagePromptTokens(const Tokenizer& tokenizer,

@@ -11,7 +11,9 @@
 #include <gufo/ext/image.hpp>
 #include <gufo/ext/text.hpp>
 #include <memory>
+#include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -46,6 +48,8 @@ struct ImagePrompt {
   std::vector<Image> images;
   std::size_t stable_prefix_tokens = 0;
   std::vector<std::uint8_t> cache_identity;
+  std::string encoder_identity;
+  ext::TextRunnerToken image_pad_token = 0;
 
   [[nodiscard]] std::span<const std::uint8_t> IdentityForPrefix(
       std::size_t token_count) const;
@@ -56,6 +60,17 @@ struct ImagePrompt {
                                              std::string_view encoder_identity,
                                              std::uint32_t max_context,
                                              ImageCache* cache = nullptr);
+
+/// `prompt` for `tokens`, another tokenization of its text that keeps its
+/// first `common` tokens and continues with its tokens from `seam` on at
+/// `aligned_seam` (#1539): images before `common` stay, images at or after
+/// `seam` move by `aligned_seam - seam`, images inside `[common, seam)` move
+/// in order to the `<|image_pad|>` runs `tokens` holds before `aligned_seam`,
+/// and cache identities follow the moved positions. Empty when an image
+/// straddles `common` or `seam`, or its pads are not found.
+[[nodiscard]] std::optional<ImagePrompt> RealignImagePrompt(
+    const ImagePrompt& prompt, std::span<const ext::TextRunnerToken> tokens,
+    std::size_t common, std::size_t seam, std::size_t aligned_seam);
 
 /// The token count of PrepareImagePrompt's expansion, also beyond any context
 /// limit. Keeps no prepared image: each one is released, or left to `cache`,

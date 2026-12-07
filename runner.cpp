@@ -166,7 +166,26 @@ class ImageSource final : public ImageInputs {
 
 class ImageContext final : public TextPromptContext {
  public:
-  std::shared_ptr<const ImagePrompt> prompt;
+  explicit ImageContext(std::shared_ptr<const ImagePrompt> image_prompt)
+      : prompt(std::move(image_prompt)) {
+    cache_identity = prompt->cache_identity;
+    for (const auto& image : prompt->images) {
+      const auto identity = prompt->IdentityForPrefix(image.span.first);
+      cache_prefixes.push_back(
+          {image.span.first, {identity.begin(), identity.end()}});
+    }
+  }
+
+  [[nodiscard]] std::shared_ptr<const TextPromptContext> Realigned(
+      std::span<const TextRunnerToken> tokens, std::size_t common,
+      std::size_t seam, std::size_t aligned_seam) const override {
+    auto moved =
+        RealignImagePrompt(*prompt, tokens, common, seam, aligned_seam);
+    if (!moved) return nullptr;
+    return std::make_shared<ImageContext>(
+        std::make_shared<const ImagePrompt>(std::move(*moved)));
+  }
+
   [[nodiscard]] std::size_t PrefillStop(std::size_t position,
                                         bool up) const override {
     for (const auto& image : prompt->images) {
@@ -176,6 +195,8 @@ class ImageContext final : public TextPromptContext {
     }
     return position;
   }
+
+  std::shared_ptr<const ImagePrompt> prompt;
 };
 
 class Ling32TextRunnerState final : public TextRunnerState {
@@ -461,17 +482,9 @@ class Ling32TextRunner final : public HipTextModelRunner {
       const ChatRequest& request) const override {
     if (HasImages(request)) {
       auto prompt = PrepareImages(request);
-      auto context = std::make_shared<ImageContext>();
-      context->cache_identity = prompt->cache_identity;
-      for (const auto& image : prompt->images) {
-        const auto identity = prompt->IdentityForPrefix(image.span.first);
-        context->cache_prefixes.push_back(
-            {image.span.first, {identity.begin(), identity.end()}});
-      }
       TextPreparedPrompt prepared{RunnerTokens(prompt->tokens), nullptr};
       prepared.cache_prefix_tokens = prompt->stable_prefix_tokens;
-      context->prompt = std::move(prompt);
-      prepared.context = std::move(context);
+      prepared.context = std::make_shared<ImageContext>(std::move(prompt));
       return prepared;
     }
     std::vector<ContentSpan> spans;
